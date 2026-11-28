@@ -409,6 +409,26 @@ function Assert-Endpoint {
     }
 }
 
+function ConvertTo-EndpointDisplay {
+    # The Codex client talks to <origin>/backend-api/codex. A saved or user-typed
+    # base URL is stored as a bare origin, so add the path back for the prompt —
+    # otherwise the default looks wrong and the user re-types it every time.
+    param(
+        [AllowEmptyString()]
+        [string]$Value,
+        [AllowEmptyString()]
+        [string]$Fallback
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        if ([string]::IsNullOrWhiteSpace($Fallback)) { return $DefaultEndpoint }
+        return $Fallback
+    }
+    $trimmed = $Value.Trim().TrimEnd('/')
+    if ($trimmed -match '/backend-api/codex$') { return $trimmed }
+    return $trimmed + '/backend-api/codex'
+}
+
 function Assert-Catalog {
     param(
         [Parameter(Mandatory = $true)]
@@ -636,7 +656,12 @@ function Show-FVCodexStatus($Status) {
 }
 
 function Read-FVCodexAction($Status) {
-    # Returns 'update', 'reinstall', or 'skip'.
+    # Returns 'install' (nothing installed yet), 'update', 'reinstall', or 'skip'.
+    $installed = [bool](Get-Prop $Status 'portableInstalled' $false)
+    if (-not $installed) {
+        # First install: there is nothing to choose, the opt-in answer was yes.
+        return 'install'
+    }
     $outdated = [bool](Get-Prop $Status 'outdated' $false)
     Write-Host ''
     Write-Host (Ui 'Choose an action for FVCodex:' 'Chon thao tac cho FVCodex:') -ForegroundColor Cyan
@@ -762,75 +787,67 @@ $InstallFVCodex = $false
 $FVCodexProfile = 'shared'
 $PatchFVCodexVSCode = $false
 
-# ---- Existing FVCodex detection -------------------------------------------
+# ---- FVCodex opt-in (asked first) -----------------------------------------
+# Ask whether FVCodex is wanted at all before looking at any existing install.
+# The status report and its update/rebuild menu only make sense for someone who
+# actually uses FVCodex, so it must not appear to a user who is about to answer
+# "no" here.
+$fvWanted = $false
+if ($FVCodex) {
+    $fvWanted = $true
+}
+elseif ($Mode -eq 'account' -and -not $NonInteractive -and -not $Doctor) {
+    Write-Host ''
+    Write-Host 'FVCodex is a portable Codex desktop build with enhanced OpenAI-compatible endpoint support.'
+    Write-Host 'It does not modify or replace the original Codex app.'
+    $fvWanted = Read-YesNo 'Would you like to install and configure FVCodex as well?'
+}
+
+# ---- Existing FVCodex detection (only when opted in) -----------------------
 # A Codex auto-update replaces the MSIX the portable build was copied from, so an
 # FVCodex install silently goes stale: it keeps the old renderer the patches were
 # written for and misses the client's own fixes. Detect it here, offer to rebuild,
 # and prefill the saved endpoint/key/model so the user only confirms them.
 $fvStatus = $null
-$fvAction = 'skip'
-$fvQuestionsAsked = $false
-if (-not $Doctor) {
+$fvAction = 'install'
+if ($fvWanted -and -not $Doctor) {
     $fvStatus = Get-FVCodexStatus
     if ($null -ne $fvStatus -and [bool](Get-Prop $fvStatus 'portableInstalled' $false)) {
         Show-FVCodexStatus $fvStatus
         if ($NonInteractive) {
             # Non-interactive runs never prompt: rebuild only when it is stale.
-            $fvAction = if ([bool](Get-Prop $fvStatus 'outdated' $false)) { 'update' } else { 'skip' }
+            $fvAction = if ([bool](Get-Prop $fvStatus 'outdated' $false)) { 'update' } else { 'install' }
             Write-Host ('FVCodex: ' + $fvAction) -ForegroundColor Cyan
         }
         else {
             $fvAction = Read-FVCodexAction $fvStatus
         }
-        if ($fvAction -ne 'skip') {
-            # An existing install already has a profile; keep it instead of asking
-            # again (a shared<->isolated switch moves the history directory).
-            $savedProfile = [string](Get-Prop $fvStatus 'profile' '')
-            if ($savedProfile -in @('shared', 'isolated')) {
-                $FVCodexProfile = $savedProfile
-                if (-not $NonInteractive) {
-                    Write-Host ''
-                    Write-Host (Ui ('Keeping the existing ' + $savedProfile + ' profile.') ('Giu nguyen profile ' + $savedProfile + ' dang dung.')) -ForegroundColor Cyan
-                    $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
-                    $fvQuestionsAsked = $true
-                }
-            }
-            elseif (-not $NonInteractive) {
-                $FVCodexProfile = Read-FVCodexProfile
-                $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
-                $fvQuestionsAsked = $true
-            }
-            if ($NonInteractive) { $fvQuestionsAsked = $true }
-            $InstallFVCodex = $true
-            $FVCodex = $true
-            if ($Mode -ne 'account') {
-                Write-Host ''
-                Write-Host (Ui 'FVCodex requires account mode; switching this run to account mode.' 'FVCodex can che do account; chuyen lan chay nay sang account mode.') -ForegroundColor Yellow
-                $Mode = 'account'
-            }
-        }
+        # "Skip" means the user changed their mind at the status screen; honour it
+        # by leaving the existing installation completely untouched.
+        if ($fvAction -eq 'skip') { $fvWanted = $false }
     }
 }
 
-if ($FVCodex -and $Mode -ne 'account') {
+if ($fvWanted -and $Mode -ne 'account') {
     throw '-FVCodex requires -Mode account. FVCodex is installed after account-mode configuration.'
 }
-if ($Mode -eq 'account' -and $FVCodex -and -not $fvQuestionsAsked) {
+if ($fvWanted) {
     $InstallFVCodex = $true
+    $FVCodex = $true
     if (-not $NonInteractive) {
-        $FVCodexProfile = Read-FVCodexProfile
+        # An existing install already has a profile; keep it instead of asking
+        # again (a shared<->isolated switch moves the history directory).
+        $savedProfile = [string](Get-Prop $fvStatus 'profile' '')
+        if ($savedProfile -in @('shared', 'isolated')) {
+            $FVCodexProfile = $savedProfile
+            Write-Host ''
+            Write-Host (Ui ('Keeping the existing ' + $savedProfile + ' profile.') ('Giu nguyen profile ' + $savedProfile + ' dang dung.')) -ForegroundColor Cyan
+        }
+        else {
+            $FVCodexProfile = Read-FVCodexProfile
+        }
         $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
     }
-}
-elseif ($Mode -eq 'account' -and -not $NonInteractive) {
-    Write-Host ''
-    Write-Host 'FVCodex is a portable Codex desktop build with enhanced OpenAI-compatible endpoint support.'
-    Write-Host 'It does not modify or replace the original Codex app.'
-    $InstallFVCodex = Read-YesNo 'Would you like to install and configure FVCodex as well?'
-    if ($InstallFVCodex) {
-        $FVCodexProfile = Read-FVCodexProfile
-    }
-    $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
 }
 if ($InstallFVCodex -and $NonInteractive) { $FVCodexProfile = 'shared' }
 if ($Mode -eq 'account') {
@@ -862,36 +879,27 @@ if ($Mode -eq 'custom-endpoint') {
 $existingApiKey = Get-ExistingApiKey
 if ($NonInteractive) {
     # Keep the saved endpoint/model/effort for an unattended update instead of
-    # resetting to defaults; an explicit -BaseUrl still wins via $Mode defaults.
-    $endpoint = $DefaultEndpoint
-    if ($fvAction -ne 'skip') {
-        $savedEndpoint = [string](Get-Prop $fvStatus 'baseUrl' '')
-        if (-not [string]::IsNullOrWhiteSpace($savedEndpoint)) { $endpoint = $savedEndpoint }
-    }
+    # resetting to defaults.
+    $endpoint = ConvertTo-EndpointDisplay -Value ([string](Get-Prop $fvStatus 'baseUrl' '')) -Fallback $DefaultEndpoint
     $apiKey = Read-ApiKey -ExistingValue $existingApiKey
     $model = $DefaultModel
-    if ($fvAction -ne 'skip') {
-        $savedModel = [string](Get-Prop $fvStatus 'model' '')
-        if (-not [string]::IsNullOrWhiteSpace($savedModel)) { $model = $savedModel }
-    }
+    if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $fvStatus 'model' ''))) { $model = [string]$fvStatus.model }
     $modelDisplayName = $null
     $effort = $DefaultEffort
-    if ($fvAction -ne 'skip') {
-        $savedEffort = [string](Get-Prop $fvStatus 'effort' '')
-        if (-not [string]::IsNullOrWhiteSpace($savedEffort)) { $effort = $savedEffort }
-    }
+    if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $fvStatus 'effort' ''))) { $effort = [string]$fvStatus.effort }
 }
 else {
     # On an update run, default every answer to what is already installed so the
     # user can keep it by pressing Enter (or change just the one value they need).
-    $savedEndpoint = [string](Get-Prop $fvStatus 'baseUrl' '')
+    # baseUrl is saved as a bare origin; show it with the /backend-api/codex path
+    # the client actually talks to, matching $DefaultEndpoint.
+    $savedEndpoint = ConvertTo-EndpointDisplay -Value ([string](Get-Prop $fvStatus 'baseUrl' '')) -Fallback $DefaultEndpoint
     $savedModel = [string](Get-Prop $fvStatus 'model' '')
     $savedEffort = [string](Get-Prop $fvStatus 'effort' '')
-    if ([string]::IsNullOrWhiteSpace($savedEndpoint)) { $savedEndpoint = $DefaultEndpoint }
     if ([string]::IsNullOrWhiteSpace($savedModel)) { $savedModel = $DefaultModel }
     if ([string]::IsNullOrWhiteSpace($savedEffort)) { $savedEffort = $DefaultEffort }
 
-    if ($fvAction -ne 'skip') {
+    if ($fvAction -eq 'update' -or $fvAction -eq 'reinstall') {
         Write-Host ''
         Write-Host (Ui 'Press Enter to keep each saved value, or type a new one.' 'Nhan Enter de giu gia tri da luu, hoac nhap gia tri moi.') -ForegroundColor Cyan
     }
