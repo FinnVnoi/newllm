@@ -105,6 +105,16 @@ The installer records its own installer version, the source Codex version, and t
 - **Reinstall**: rebuild/reset the selected installation from the current Codex MSIX.
 - **Update**: keep the installation flow, refresh FVCodex from the current source, and allow the endpoint, API key, model, reasoning effort, profile, and VS Code choice to be changed.
 
+Because a Codex Store update replaces the MSIX that the portable copy was built from, FVCodex can silently go stale: it keeps an older renderer and misses the newer client's fixes. Both `codex_install.ps1` and `install-fvcodex.ps1` compare the recorded build against the Codex version actually installed (and check that the portable `app.asar` still carries the patches). When they differ, the status line reports the installed build against the current one, the action defaults to **Update**, and the endpoint, model and reasoning-effort prompts default to the saved values so you can keep them with Enter and only re-enter what changed. The API key is reused from `CODEX_API_KEY` unless you type a new one.
+
+The underlying check is available as a machine-readable command, which the PowerShell scripts call and which you can also run directly:
+
+```powershell
+node .\fvcodex-patch.js --status
+```
+
+It prints one JSON object with `msixVersion`, `installedVersion`, `outdated`, `outdatedReason`, `asarPatched`, `mode`, `baseUrl`, `model`, `effort` and `apiKeyConfigured`.
+
 The same actions can be selected non-interactively with `-Update` or `-Reinstall`:
 
 ```powershell
@@ -250,6 +260,8 @@ powershell -ExecutionPolicy Bypass -File .\codex_install.ps1
 ```
 
 The installer first asks for a mode, then prompts for endpoint, API key, model, and reasoning effort. Press Enter to use the defaults shown in the prompt. In `custom-endpoint`, an unknown model also gets a display-name prompt and is added to the installed catalog. In interactive Windows `account` mode, the installer additionally asks whether to install FVCodex portable. If Yes, it closes Codex only after confirmation, copies and patches a separate portable build, and creates the **FVCodex** Desktop shortcut; the original Codex MSIX remains untouched. If No, the existing account-mode flow is unchanged.
+
+If FVCodex is already installed, the installer reports it before anything else — the build it was made from, the Codex version installed now, and whether the patches are still applied — and offers to update, rebuild from scratch, or leave it alone. An update switches the run to `account` mode when needed and defaults the endpoint, model and reasoning-effort prompts to the saved values, so a Codex Store update is recovered by accepting the defaults; the API key is reused from `CODEX_API_KEY` unless a new one is typed. A non-interactive run updates automatically only when the build is stale, and skips otherwise.
 
 Select a mode explicitly when scripting:
 
