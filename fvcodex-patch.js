@@ -98,6 +98,11 @@ function asarNeedles(asarPath, patches) {
   const buf = fs.readFileSync(asarPath);
   const h = asarRead(buf);
   const applied = [];
+  // Per-patch tally so a miss is reported once for the patch, not once for every
+  // file its path pattern happens to match. Patches are keyed by chunk directory
+  // (the bundle's chunk ids change each Codex update), so a wide pattern can
+  // legitimately test thousands of files and match exactly one.
+  const hits = patches.map(function () { return { applied: 0, seen: 0 }; });
   let changed = 0;
   walkLeaves(h.obj, '', function (entry, filePath) {
     if (typeof entry.size !== 'number' || entry.unpacked || !entry.integrity) return;
@@ -107,9 +112,9 @@ function asarNeedles(asarPath, patches) {
       const off = parseInt(entry.offset, 10);
       const start = h.dataStart + off;
       const content = buf.slice(start, start + entry.size);
-      if (p.reapply && p.new && content.indexOf(p.new) >= 0) continue;
+      if (p.reapply && p.new && content.indexOf(p.new) >= 0) { hits[i].seen++; continue; }
       const idx = content.indexOf(p.old);
-      if (idx < 0) { warn('needle khong thay: ' + filePath + ' (' + p.desc + ')'); continue; }
+      if (idx < 0) continue;
       const rep = p.new + '\n'.repeat(Math.max(0, p.old.length - p.new.length));
       if (rep.length !== p.old.length) { warn('length mismatch: ' + filePath); continue; }
       buf.write(rep, start + idx, 'latin1');
@@ -118,6 +123,8 @@ function asarNeedles(asarPath, patches) {
       entry.integrity.blocks = hashBlocks(next, bs);
       entry.integrity.hash = crypto.createHash('sha256').update(next).digest('hex');
       changed++;
+      hits[i].seen++;
+      hits[i].applied++;
       applied.push('patch ' + filePath + ' (' + p.desc + ')');
     }
   });
@@ -130,6 +137,10 @@ function asarNeedles(asarPath, patches) {
     // Write first: only report patches that actually reached disk.
     fs.writeFileSync(asarPath, buf);
     for (let i = 0; i < applied.length; i++) ok(applied[i]);
+  }
+  for (let i = 0; i < patches.length; i++) {
+    if (hits[i].seen) continue;
+    warn('needle khong thay: ' + patches[i].desc);
   }
   return changed;
 }
@@ -202,84 +213,91 @@ function patchExeHash(asarPath, exePath, originalHashHex) {
   ok('va hash nhung trong ' + EXE_NAME + ' @' + idx);
 }
 
-/* ---------------- App patches ---------------- */
+/* ---------------- App patches ----------------
+   The renderer is a minified Vite bundle whose async chunk ids and hashes change
+   on every Codex update, so every patch here keys off the chunk *directory*
+   only and matches a needle that occurs exactly once in the whole asar. That
+   keeps the usage-limit bypass applied across desktop updates instead of
+   silently reporting "needle khong thay" after a version bump.
+
+   Why the bypass exists: FVCodex runs Codex against a custom endpoint
+   (baseUrl), so the account quota that the client reads from the first-party
+   API is not the quota that actually gates requests. Left alone, Codex greys
+   out the composer's send button ("out of Codex and Work usage") and refuses
+   to submit even though the custom endpoint would accept the turn.
+
+   Gate chain in the renderer (build 26.1120.5083.0):
+     a6kU.o  -> ["reserve-limit" | "usage-limit"]  (quota-exhausted atom)
+       -> CodexComposerAdapter: submitDisabledReasons
+       -> CodexComposer: submitDisabled -> send action disabled -> grey button
+     rateLimitState.sendBlocked / sendBlockedByUsage -> blocksSubmit, chat composer
+     submit handler guard -> refuses the request itself
+   Neutralising the source selectors plus the submit guard lifts the gate at
+   every consumer, including surfaces not enumerated here. */
 const APP_PATCHES = [
   {
-    path: /\/webview\/assets\/composer-content-.*\.js$/,
-    old: 'V=i===`local`&&y||Qg(g,r)',
-    new: 'V=!1',
+    // The quota-exhausted selector behind the Codex composer's disabled send
+    // button. It feeds submitDisabledReasons, from which the composer derives
+    // submitDisabled. Return no reason at all: with a custom endpoint neither
+    // the first-party usage limit ("usage-limit") nor the reserve/luna quota
+    // ("reserve-limit") decides whether a turn may be sent.
+    path: /\/webview\/assets\/async\/[^/]+\.js$/,
+    old: '[t(l.F9,e)&&"reserve-limit","local"===e&&t(c)&&"usage-limit"].filter(Boolean).join(",")',
+    new: '""/*FVC6*/',
     reapply: true,
-    desc: 'chan Codex local'
+    desc: 'bo reason quota khoi submitDisabledReasons (Codex composer)'
   },
   {
-    path: /\/webview\/assets\/app-initial-.*\.js$/,
-    old: 'sendBlockReason:d?.block_reason??null,sendBlocked:d!=null',
-    new: 'sendBlockReason:null,sendBlocked:!1',
+    // Rate-limit state object: every consumer reads sendBlocked == true when a
+    // feature is blocked (premium / codex_rate_limit / message_limit / ...).
+    // The trailing `}` belongs to the state object and must stay.
+    path: /\/webview\/assets\/async\/[^/]+\.js$/,
+    old: 'sendBlocked:null!=w}',
+    new: 'sendBlocked:!1/*7*/}',
     reapply: true,
-    desc: 'state rate-limit'
+    desc: 'rate-limit state sendBlocked = false'
   },
   {
-    path: /\/webview\/assets\/app-primary-.*\.js$/,
-    old: 'if(n.sendBlocked)return Ie(!1),!1;',
-    new: 'if(!1)return Ie(!1),!1;',
+    // `&&(` stays: the expression after it is left intact and short-circuits.
+    path: /\/webview\/assets\/async\/[^/]+\.js$/,
+    old: 'sendBlockedByUsage:null!=w&&(',
+    new: 'sendBlockedByUsage:!1/*8*/&&(',
     reapply: true,
-    desc: 'guard submit'
+    desc: 'rate-limit state sendBlockedByUsage = false'
   },
   {
-    path: /\/webview\/assets\/codex-composer-adapter-.*\.js$/,
-    old: 'let Ti=vt||Ur||Pn||on&&sn||Hn||Cr&&sr||Nr?.isLoading===!0||In||Gr,',
-    new: 'let Ti=!1,',
+    // blocksSubmit is what greys out the generic/chat composer action. All three
+    // operands are first-party quota state (premiumBlocked, work-usage
+    // sendBlocked, sendBlockedByUsage), so drop the whole expression.
+    path: /\/webview\/assets\/async\/[^/]+\.js$/,
+    old: 'blocksSubmit:i||a||r.rateLimitState.sendBlockedByUsage',
+    new: 'blocksSubmit:!1/*FVC9*/',
     reapply: true,
-    desc: 'submitDisabled OR-gate'
+    desc: 'blocksSubmit = false (custom endpoint)'
   },
   {
-    path: /\/assets\/async\/589850\.[0-9a-f]+\.js$/,
-    old: 'c="local"===w&&P||(0,tP.is)(T,f)',
-    new: 'c=!1/*FVC1*/',
+    // Codex composer's own sendBlocked, which drives the usage banner and the
+    // premium-recovery upsell around the (now enabled) send button. Patch the
+    // returned object property rather than the assignment: the minifier
+    // renumbers the `(0,tO.is)` module alias between builds, so the right-hand
+    // expression is not stable enough to match.
+    path: /\/webview\/assets\/async\/[^/]+\.js$/,
+    // `0` rather than `!1` keeps the replacement byte-for-byte the same length
+    // as the original (`!1` would be one byte longer than `d`); downstream
+    // consumers only test this for truthiness.
+    old: ',rateLimitWarningThreshold:F,sendBlocked:d}',
+    new: ',rateLimitWarningThreshold:F,sendBlocked:0}',
     reapply: true,
-    desc: 'composer sendBlocked selector'
+    desc: 'codex composer sendBlocked = false'
   },
   {
-    path: /\/assets\/async\/24191\.[0-9a-f]+\.js$/,
-    old: 'sendBlockReason:m?.block_reason??null,sendBlocked:null!=m',
-    new: 'sendBlockReason:null,sendBlocked:!1',
+    // Hard guard in the submit handler: it aborts the request before it is even
+    // built when the rate-limit state says a send is blocked.
+    path: /\/webview\/assets\/async\/[^/]+\.js$/,
+    old: 'if(n.sendBlocked)return nD(!1),!1;',
+    new: 'if(!1)return nD(!1),!1;/*F11*/',
     reapply: true,
-    desc: 'state rate-limit (queries)'
-  },
-  {
-    path: /\/assets\/async\/638132\.[0-9a-f]+\.js$/,
-    old: 'if(n.sendBlocked)return t5(!1),!1;',
-    new: 'if(!1)return t5(!1),!1;',
-    reapply: true,
-    desc: 'guard submit'
-  },
-  {
-    path: /\/assets\/async\/207329\.[0-9a-f]+\.js$/,
-    old: 'aN=oN||null!=ax&&"ready"!==ax.status||au||oO||oQ||ii||o8',
-    new: 'aN=oN||null!=ax&&"ready"!==ax.status||au||oO||o8/*FVC2*/',
-    reapply: true,
-    desc: 'composer submitDisabled rate-limit gate'
-  },
-  {
-    path: /\/assets\/async\/207329\.[0-9a-f]+\.js$/,
-    old: 'aL=null!=aU||aR',
-    new: 'aL=!1/*FVC3*/  ',
-    reapply: true,
-    desc: 'composer model-limit submit gate'
-  },
-  {
-    path: /\/assets\/async\/589850\.[0-9a-f]+\.js$/,
-    old: 'gD=gL||sj||sT',
-    new: 'gD=gL/*FVC4*/',
-    reapply: true,
-    desc: 'codex composer policy-blocking submit gate'
-  },
-  {
-    path: /\/assets\/async\/589850\.[0-9a-f]+\.js$/,
-    old: 'gL=iO||null!=uO||sF||mZ||g_&&sz?.type!=="local"',
-    new: 'gL=!1/*FVC5*/',
-    reapply: true,
-    desc: 'codex composer submit readiness gate'
+    desc: 'guard submit: khong chan khi het usage'
   }
 ];
 
@@ -1280,6 +1298,99 @@ function uninstall() {
   return 0;
 }
 
+/* Machine-readable status for the PowerShell front-ends (codex_install.ps1 /
+   install-fvcodex.ps1). Those scripts cannot import this file, so they shell
+   out to `--status` and parse one JSON object instead of regex-scraping the
+   human output of --doctor. Keep every field optional-safe: an absent MSIX or a
+   missing install state are normal, not errors. */
+function statusJson() {
+  const msix = findMsixApp();
+  const msixVersion = msix ? sourceVersion(msix) : '';
+  const st = readInstallState();
+  const portableApp = path.join(FV_HOME, 'portable', 'app');
+  const portableExe = findAppExe(portableApp);
+  const installedVersion = st ? String(st.sourceVersion || '') : '';
+  const key = resolveKey();
+
+  // FVCodex is stale when the portable build was copied from an older MSIX than
+  // the one now installed: the bundled renderer/Vite chunks the patches target
+  // moved, and the copy also misses the newer client's own fixes.
+  let outdated = false;
+  // Machine-readable cause so the caller can localize; never user-facing text.
+  let reason = '';
+  if (portableExe && msix && installedVersion && msixVersion && installedVersion !== 'unknown' && msixVersion !== 'unknown') {
+    if (compareVersion(appVersion('Codex_' + installedVersion + '_'), appVersion('Codex_' + msixVersion + '_')) < 0) {
+      outdated = true;
+      reason = 'desktop-updated';
+    }
+  }
+
+  // The asar may be patched while the bundled client is stale, or a Codex update
+  // may have replaced the portable app under an existing state file. Probe the
+  // patched markers directly rather than trusting the state's timestamp.
+  const portableAsar = path.join(portableApp, 'resources', 'app.asar');
+  let asarPatched = null;
+  if (portableExe && fs.existsSync(portableAsar)) {
+    try {
+      asarPatched = asarHasMarkers(portableAsar);
+    } catch (e) { asarPatched = null; }
+  }
+  if (asarPatched === false && portableExe) {
+    outdated = true;
+    reason = reason || 'patches-missing';
+  }
+
+  return {
+    schemaVersion: 1,
+    installerVersion: INSTALLER_VERSION,
+    msixDir: msix || '',
+    msixVersion: msixVersion || '',
+    portableInstalled: !!portableExe,
+    portableExe: portableExe || '',
+    installedVersion: installedVersion,
+    outdated: outdated,
+    outdatedReason: reason,
+    asarPatched: asarPatched,
+    mode: st ? String(st.mode || '') : '',
+    profile: st ? String(st.profile || '') : '',
+    configMode: st ? String(st.configMode || '') : '',
+    installerVersionInstalled: st ? String(st.installerVersion || '') : '',
+    installedAt: st ? String(st.installedAt || '') : '',
+    baseUrl: resolveBase(),
+    model: st ? String(st.model || '') : resolveModel(),
+    effort: st ? String(st.effort || '') : resolveEffort(),
+    apiKeyConfigured: !!key,
+    statePath: INSTALL_STATE,
+    portablePath: FV_HOME
+  };
+}
+
+/* Does the portable asar carry every patch marker? Used by --status to detect a
+   portable copy that was replaced by a Codex auto-update. Returns null when the
+   asar cannot be read (permissions), so callers do not treat "unknown" as
+   "unpatched". */
+function asarHasMarkers(asarPath) {
+  let buf;
+  try { buf = fs.readFileSync(asarPath); } catch (e) { return null; }
+  const jsonLen = buf.readUInt32LE(12);
+  const dataStart = 8 + buf.readUInt32LE(4);
+  let obj;
+  try { obj = JSON.parse(buf.slice(16, 16 + jsonLen).toString('utf8')); } catch (e) { return null; }
+  const present = new Set();
+  const markers = APP_PATCHES.filter(function (p) { return p.new; }).map(function (p) { return p.new; });
+  let anyEntry = false;
+  walkLeaves(obj, '', function (entry, filePath) {
+    if (typeof entry.size !== 'number' || entry.unpacked || !entry.integrity) return;
+    if (!/\/webview\/assets\/async\/[^/]+\.js$/.test(filePath)) return;
+    anyEntry = true;
+    const start = dataStart + parseInt(entry.offset, 10);
+    const c = buf.slice(start, start + entry.size);
+    markers.forEach(function (m) { if (c.indexOf(m) >= 0) present.add(m); });
+  });
+  if (!anyEntry) return null;
+  return present.size === markers.length;
+}
+
 function doctor() {
   log('=== FVCodex doctor ===');
   log('node: ' + process.version);
@@ -1348,6 +1459,12 @@ function patchAsarOnly() {
 }
 
 function main() {
+  if (has('status')) {
+    // Single-line JSON so a PowerShell caller can ConvertFrom-Json the whole
+    // stdout even when a warning was printed first.
+    process.stdout.write(JSON.stringify(statusJson()) + '\n');
+    return 0;
+  }
   if (DOCTOR) return doctor();
   if (UNINSTALL) return uninstall();
   if (RESTORE_ONLY) return restoreOnly();

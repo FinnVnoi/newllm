@@ -33,6 +33,25 @@ function Read-Choice([string]$Label, [string]$Default, [string[]]$Allowed) {
     return $v
 }
 
+function Get-FVCodexStatus {
+    # Ask fvcodex-patch.js for the authoritative view (installed build vs the Codex
+    # MSIX that is actually present, and whether the asar still carries the
+    # patches). Falls back to $null so the state-file check below still runs when
+    # node is unavailable.
+    $script = Join-Path $root 'fvcodex-patch.js'
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { return $null }
+    try {
+        $raw = & node $script '--status' 2>$null | Out-String
+    }
+    catch {
+        return $null
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $line = @($raw -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+    if (-not $line.Count) { return $null }
+    try { return ($line[0] | ConvertFrom-Json) } catch { return $null }
+}
+
 function Get-FVCodexInstallInfo {
     $statePath = Join-Path $env:APPDATA 'FVCodex\install-state.json'
     $portablePath = Join-Path $env:LOCALAPPDATA 'FVCodex\portable'
@@ -42,6 +61,7 @@ function Get-FVCodexInstallInfo {
     if (Test-Path -LiteralPath $statePath -PathType Leaf) {
         try { $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json } catch { $state = $null }
     }
+    $status = Get-FVCodexStatus
     $components = New-Object System.Collections.Generic.List[string]
     if (Test-Path -LiteralPath $portablePath -PathType Container) { [void]$components.Add('FVCodex portable desktop') }
     if (Test-Path -LiteralPath $profilePath -PathType Container) { [void]$components.Add('FVCodex isolated profile') }
@@ -49,10 +69,31 @@ function Get-FVCodexInstallInfo {
     $vsBackups = @(Get-ChildItem (Join-Path $env:USERPROFILE '.vscode\extensions') -Filter '*.codex-unblock.bak' -Recurse -File -ErrorAction SilentlyContinue)
     if ($vsBackups.Count -gt 0) { [void]$components.Add('VS Code Codex patch (' + $vsBackups.Count + ' backup file(s))') }
     if ($null -ne $state -and $state.PSObject.Properties.Name -contains 'mode') { [void]$components.Add('Codex endpoint configuration (' + [string]$state.mode + ')') }
+
+    # A stale installer version OR a portable build older than the installed Codex
+    # app both mean "update available". The second is what happens silently after
+    # a Codex auto-update, and it is the case users actually hit.
+    $installerOld = ($null -eq $state -or $state.PSObject.Properties.Name -notcontains 'installerVersion' -or [string]$state.installerVersion -ne $InstallerVersion)
+    $buildOld = ($null -ne $status -and [bool]$status.outdated)
+    $installedBuild = ''
+    $currentBuild = ''
+    if ($null -ne $status) {
+        $installedBuild = [string]$status.installedVersion
+        $currentBuild = [string]$status.msixVersion
+    }
+    elseif ($null -ne $state -and $state.PSObject.Properties.Name -contains 'sourceVersion') {
+        $installedBuild = [string]$state.sourceVersion
+    }
+
     [pscustomobject]@{
         Detected = ($components.Count -gt 0)
         Version = if ($null -ne $state -and $state.PSObject.Properties.Name -contains 'installerVersion') { [string]$state.installerVersion } else { 'legacy/unknown' }
-        IsOld = ($null -eq $state -or $state.PSObject.Properties.Name -notcontains 'installerVersion' -or [string]$state.installerVersion -ne $InstallerVersion)
+        IsOld = ($installerOld -or $buildOld)
+        InstallerOld = $installerOld
+        BuildOld = $buildOld
+        InstalledBuild = $installedBuild
+        CurrentBuild = $currentBuild
+        Status = $status
         State = $state
         Components = @($components)
         StatePath = $statePath
@@ -63,11 +104,21 @@ function Show-FVCodexInstallInfo($info) {
     Write-Host ''
     Write-Host 'Existing FVCodex installation detected:' -ForegroundColor Yellow
     Write-Host ('  Installer version: ' + $info.Version)
-    Write-Host ('  Status: ' + $(if ($info.IsOld) { 'older installation / update available' } else { 'current installer version' })) -ForegroundColor $(if ($info.IsOld) { 'Yellow' } else { 'Green' })
-    foreach ($component in $info.Components) { Write-Host ('  - ' + $component) }
-    if ($info.State -and $info.State.PSObject.Properties.Name -contains 'sourceVersion') {
-        Write-Host ('  Source Codex version: ' + [string]$info.State.sourceVersion)
+    if ($info.InstalledBuild) {
+        $buildLine = '  FVCodex build from Codex: ' + $info.InstalledBuild
+        if ($info.CurrentBuild) { $buildLine += '  (Codex installed now: ' + $info.CurrentBuild + ')' }
+        Write-Host $buildLine
     }
+    if ($info.BuildOld) {
+        Write-Host '  Status: FVCodex is older than the installed Codex app - update recommended' -ForegroundColor Yellow
+    }
+    elseif ($info.InstallerOld) {
+        Write-Host '  Status: older installation / update available' -ForegroundColor Yellow
+    }
+    else {
+        Write-Host '  Status: current' -ForegroundColor Green
+    }
+    foreach ($component in $info.Components) { Write-Host ('  - ' + $component) }
 }
 
 if (-not $Doctor -and -not $NonInteractive) {
@@ -96,6 +147,11 @@ if (-not $Doctor -and -not $NonInteractive) {
         if (-not $ConfigMode -and $existingInstall.State.PSObject.Properties.Name -contains 'configMode') { $ConfigMode = [string]$existingInstall.State.configMode }
         if (-not $Profile -and $existingInstall.State.PSObject.Properties.Name -contains 'profile' -and [string]$existingInstall.State.profile -in @('shared','isolated')) { $Profile = [string]$existingInstall.State.profile }
         if (-not $BaseUrl -and $existingInstall.State.PSObject.Properties.Name -contains 'baseUrl') { $BaseUrl = [string]$existingInstall.State.baseUrl }
+    }
+    # A stale build means the user wants a rebuild, so default the action to it.
+    if ($existingInstall.BuildOld -and -not $Reinstall -and -not $Update -and $installAction -eq 'new') {
+        $installAction = 'update'
+        $Update = $true
     }
     if (-not $ConfigMode) {
         Write-Host ''

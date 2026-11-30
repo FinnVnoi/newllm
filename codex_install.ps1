@@ -409,6 +409,26 @@ function Assert-Endpoint {
     }
 }
 
+function ConvertTo-EndpointDisplay {
+    # The Codex client talks to <origin>/backend-api/codex. A saved or user-typed
+    # base URL is stored as a bare origin, so add the path back for the prompt —
+    # otherwise the default looks wrong and the user re-types it every time.
+    param(
+        [AllowEmptyString()]
+        [string]$Value,
+        [AllowEmptyString()]
+        [string]$Fallback
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        if ([string]::IsNullOrWhiteSpace($Fallback)) { return $DefaultEndpoint }
+        return $Fallback
+    }
+    $trimmed = $Value.Trim().TrimEnd('/')
+    if ($trimmed -match '/backend-api/codex$') { return $trimmed }
+    return $trimmed + '/backend-api/codex'
+}
+
 function Assert-Catalog {
     param(
         [Parameter(Mandatory = $true)]
@@ -554,6 +574,118 @@ function Stop-CodexBeforeInstall {
     Start-Sleep -Seconds 2
 }
 
+function Get-Prop {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object.PSObject.Properties.Name -notcontains $Name) { return $Default }
+    $value = $Object.$Name
+    if ($null -eq $value) { return $Default }
+    return $value
+}
+
+function Get-FVCodexStatus {
+    # Single source of truth for "is FVCodex installed, and is it stale?" lives in
+    # fvcodex-patch.js --status. Parsing its JSON is more reliable than scraping
+    # --doctor text and survives field additions. $PSScriptRoot (not
+    # $scriptDirectory) because this runs from inside a function.
+    $script = Join-Path $PSScriptRoot 'fvcodex-patch.js'
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { return $null }
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $raw = & node $script '--status' 2>$null | Out-String
+    }
+    catch {
+        return $null
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $line = @($raw -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+    if (-not $line.Count) { return $null }
+    try { return ($line[0] | ConvertFrom-Json) } catch { return $null }
+}
+
+function Format-InstallDate([string]$Iso) {
+    if ([string]::IsNullOrWhiteSpace($Iso)) { return '' }
+    try { return ([datetime]::Parse($Iso)).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } catch { return $Iso }
+}
+
+function Show-FVCodexStatus($Status) {
+    Write-Host ''
+    Write-Host (Ui 'Existing FVCodex installation detected.' 'Da phat hien FVCodex tren may.') -ForegroundColor Yellow
+    $installed = [string](Get-Prop $Status 'installedVersion' '')
+    $msix = [string](Get-Prop $Status 'msixVersion' '')
+    $portable = [bool](Get-Prop $Status 'portableInstalled' $false)
+    $mode = [string](Get-Prop $Status 'mode' '')
+    $profile = [string](Get-Prop $Status 'profile' '')
+    $installedAt = Format-InstallDate ([string](Get-Prop $Status 'installedAt' ''))
+    $outdated = [bool](Get-Prop $Status 'outdated' $false)
+    $reason = [string](Get-Prop $Status 'outdatedReason' '')
+    $asarPatched = Get-Prop $Status 'asarPatched' $null
+
+    if ($portable) {
+        Write-Host (Ui ('  Build:      FVCodex portable (from Codex ' + $installed + ')') ('  Ban build:  FVCodex portable (tu Codex ' + $installed + ')'))
+    }
+    else {
+        Write-Host (Ui '  Build:      installed, but the portable app is missing' '  Ban build:  da cai, nhung thieu thu muc portable')
+    }
+    if ($mode) { Write-Host (Ui ('  Mode:       ' + $mode + $(if ($profile) { ' (' + $profile + ' profile)' } else { '' })) ('  Che do:     ' + $mode + $(if ($profile) { ' (' + $profile + ')' } else { '' }))) }
+    if ($installedAt) { Write-Host (Ui ('  Installed:  ' + $installedAt) ('  Cai luc:    ' + $installedAt)) }
+    Write-Host (Ui ('  Codex now:  ' + $msix) ('  Codex hien: ' + $msix))
+    if ($null -ne $asarPatched) {
+        Write-Host (Ui ('  Patches:    ' + $(if ($asarPatched) { 'applied' } else { 'MISSING (the app was updated or replaced)' })) ('  Patch:      ' + $(if ($asarPatched) { 'da ap' } else { 'MAT (app da bi cap nhat/ghi de)' }))) -ForegroundColor $(if ($asarPatched) { 'Green' } else { 'Yellow' })
+    }
+
+    if ($outdated) {
+        $reasonText = switch ($reason) {
+            'desktop-updated' {
+                Ui ('the Codex desktop app was updated from ' + $installed + ' to ' + $msix) ('ung dung Codex da cap nhat tu ' + $installed + ' len ' + $msix)
+            }
+            'patches-missing' {
+                Ui 'the portable build no longer carries the FVCodex patches' 'ban portable khong con chua patch FVCodex'
+            }
+            default {
+                Ui 'the build does not match the installed Codex app' 'ban build khong khop voi Codex da cai'
+            }
+        }
+        Write-Host ''
+        Write-Host (Ui ('FVCodex is out of date: ' + $reasonText + '.') ('FVCodex da cu: ' + $reasonText + '.')) -ForegroundColor Yellow
+        Write-Host (Ui 'Updating rebuilds the portable app from the current Codex and reapplies the patches.' 'Cap nhat se build lai ban portable tu Codex hien tai va ap lai patch.') -ForegroundColor Yellow
+    }
+    else {
+        Write-Host (Ui 'FVCodex is up to date with the installed Codex app.' 'FVCodex dang khop voi ban Codex da cai.') -ForegroundColor Green
+    }
+}
+
+function Read-FVCodexAction($Status) {
+    # Returns 'install' (nothing installed yet), 'update', 'reinstall', or 'skip'.
+    $installed = [bool](Get-Prop $Status 'portableInstalled' $false)
+    if (-not $installed) {
+        # First install: there is nothing to choose, the opt-in answer was yes.
+        return 'install'
+    }
+    $outdated = [bool](Get-Prop $Status 'outdated' $false)
+    Write-Host ''
+    Write-Host (Ui 'Choose an action for FVCodex:' 'Chon thao tac cho FVCodex:') -ForegroundColor Cyan
+    if ($outdated) {
+        Write-Host (Ui '  1. Update  - rebuild from the current Codex and reapply patches (recommended)' '  1. Cap nhat - build lai tu Codex hien tai va ap lai patch (khuyen nghi)')
+        Write-Host (Ui '  2. Rebuild - wipe the portable app and build it again from scratch' '  2. Cai lai  - xoa ban portable va build lai tu dau')
+        Write-Host (Ui '  3. Skip    - keep FVCodex as it is' '  3. Bo qua   - giu nguyen FVCodex')
+        # Coerce before trimming: Read-Host yields $null on redirected/closed
+        # stdin, and .Trim() on $null throws under StrictMode. The parentheses
+        # matter — [string](x).Trim() would trim first, then cast.
+        $answer = ([string](Read-Host (Ui 'Action [1]' 'Thao tac [1]'))).Trim()
+        if ($answer -eq '' -or $answer -eq '1') { return 'update' }
+        if ($answer -eq '2') { return 'reinstall' }
+        if ($answer -eq '3') { return 'skip' }
+        throw 'Action must be 1 (update), 2 (rebuild) or 3 (skip).'
+    }
+    Write-Host (Ui '  1. Rebuild - wipe the portable app and build it again from scratch' '  1. Cai lai  - xoa ban portable va build lai tu dau')
+    Write-Host (Ui '  2. Skip    - keep the current installation' '  2. Bo qua   - giu nguyen ban hien tai')
+    $answer = ([string](Read-Host (Ui 'Action [2]' 'Thao tac [2]'))).Trim()
+    if ($answer -eq '1') { return 'reinstall' }
+    if ($answer -eq '' -or $answer -eq '2') { return 'skip' }
+    throw 'Action must be 1 (rebuild) or 2 (skip).'
+}
+
 $codexHome = Get-CodexHome
 $configPath = Join-Path $codexHome 'config.toml'
 $targetCatalogPath = Join-Path $codexHome $TargetCatalogName
@@ -654,25 +786,68 @@ $Mode = Read-InstallMode
 $InstallFVCodex = $false
 $FVCodexProfile = 'shared'
 $PatchFVCodexVSCode = $false
-if ($FVCodex -and $Mode -ne 'account') {
-    throw '-FVCodex requires -Mode account. FVCodex is installed after account-mode configuration.'
+
+# ---- FVCodex opt-in (asked first) -----------------------------------------
+# Ask whether FVCodex is wanted at all before looking at any existing install.
+# The status report and its update/rebuild menu only make sense for someone who
+# actually uses FVCodex, so it must not appear to a user who is about to answer
+# "no" here.
+$fvWanted = $false
+if ($FVCodex) {
+    $fvWanted = $true
 }
-if ($Mode -eq 'account' -and $FVCodex) {
-    $InstallFVCodex = $true
-    if (-not $NonInteractive) {
-        $FVCodexProfile = Read-FVCodexProfile
-        $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
-    }
-}
-elseif ($Mode -eq 'account' -and -not $NonInteractive) {
+elseif ($Mode -eq 'account' -and -not $NonInteractive -and -not $Doctor) {
     Write-Host ''
     Write-Host 'FVCodex is a portable Codex desktop build with enhanced OpenAI-compatible endpoint support.'
     Write-Host 'It does not modify or replace the original Codex app.'
-    $InstallFVCodex = Read-YesNo 'Would you like to install and configure FVCodex as well?'
-    if ($InstallFVCodex) {
-        $FVCodexProfile = Read-FVCodexProfile
+    $fvWanted = Read-YesNo 'Would you like to install and configure FVCodex as well?'
+}
+
+# ---- Existing FVCodex detection (only when opted in) -----------------------
+# A Codex auto-update replaces the MSIX the portable build was copied from, so an
+# FVCodex install silently goes stale: it keeps the old renderer the patches were
+# written for and misses the client's own fixes. Detect it here, offer to rebuild,
+# and prefill the saved endpoint/key/model so the user only confirms them.
+$fvStatus = $null
+$fvAction = 'install'
+if ($fvWanted -and -not $Doctor) {
+    $fvStatus = Get-FVCodexStatus
+    if ($null -ne $fvStatus -and [bool](Get-Prop $fvStatus 'portableInstalled' $false)) {
+        Show-FVCodexStatus $fvStatus
+        if ($NonInteractive) {
+            # Non-interactive runs never prompt: rebuild only when it is stale.
+            $fvAction = if ([bool](Get-Prop $fvStatus 'outdated' $false)) { 'update' } else { 'install' }
+            Write-Host ('FVCodex: ' + $fvAction) -ForegroundColor Cyan
+        }
+        else {
+            $fvAction = Read-FVCodexAction $fvStatus
+        }
+        # "Skip" means the user changed their mind at the status screen; honour it
+        # by leaving the existing installation completely untouched.
+        if ($fvAction -eq 'skip') { $fvWanted = $false }
     }
-    $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
+}
+
+if ($fvWanted -and $Mode -ne 'account') {
+    throw '-FVCodex requires -Mode account. FVCodex is installed after account-mode configuration.'
+}
+if ($fvWanted) {
+    $InstallFVCodex = $true
+    $FVCodex = $true
+    if (-not $NonInteractive) {
+        # An existing install already has a profile; keep it instead of asking
+        # again (a shared<->isolated switch moves the history directory).
+        $savedProfile = [string](Get-Prop $fvStatus 'profile' '')
+        if ($savedProfile -in @('shared', 'isolated')) {
+            $FVCodexProfile = $savedProfile
+            Write-Host ''
+            Write-Host (Ui ('Keeping the existing ' + $savedProfile + ' profile.') ('Giu nguyen profile ' + $savedProfile + ' dang dung.')) -ForegroundColor Cyan
+        }
+        else {
+            $FVCodexProfile = Read-FVCodexProfile
+        }
+        $PatchFVCodexVSCode = Read-YesNo 'Patch the VS Code Codex extension too?'
+    }
 }
 if ($InstallFVCodex -and $NonInteractive) { $FVCodexProfile = 'shared' }
 if ($Mode -eq 'account') {
@@ -703,16 +878,34 @@ if ($Mode -eq 'custom-endpoint') {
 
 $existingApiKey = Get-ExistingApiKey
 if ($NonInteractive) {
-    $endpoint = $DefaultEndpoint
+    # Keep the saved endpoint/model/effort for an unattended update instead of
+    # resetting to defaults.
+    $endpoint = ConvertTo-EndpointDisplay -Value ([string](Get-Prop $fvStatus 'baseUrl' '')) -Fallback $DefaultEndpoint
     $apiKey = Read-ApiKey -ExistingValue $existingApiKey
     $model = $DefaultModel
+    if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $fvStatus 'model' ''))) { $model = [string]$fvStatus.model }
     $modelDisplayName = $null
     $effort = $DefaultEffort
+    if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $fvStatus 'effort' ''))) { $effort = [string]$fvStatus.effort }
 }
 else {
-    $endpoint = Read-PlainValue -Label 'Endpoint' -DefaultValue $DefaultEndpoint
+    # On an update run, default every answer to what is already installed so the
+    # user can keep it by pressing Enter (or change just the one value they need).
+    # baseUrl is saved as a bare origin; show it with the /backend-api/codex path
+    # the client actually talks to, matching $DefaultEndpoint.
+    $savedEndpoint = ConvertTo-EndpointDisplay -Value ([string](Get-Prop $fvStatus 'baseUrl' '')) -Fallback $DefaultEndpoint
+    $savedModel = [string](Get-Prop $fvStatus 'model' '')
+    $savedEffort = [string](Get-Prop $fvStatus 'effort' '')
+    if ([string]::IsNullOrWhiteSpace($savedModel)) { $savedModel = $DefaultModel }
+    if ([string]::IsNullOrWhiteSpace($savedEffort)) { $savedEffort = $DefaultEffort }
+
+    if ($fvAction -eq 'update' -or $fvAction -eq 'reinstall') {
+        Write-Host ''
+        Write-Host (Ui 'Press Enter to keep each saved value, or type a new one.' 'Nhan Enter de giu gia tri da luu, hoac nhap gia tri moi.') -ForegroundColor Cyan
+    }
+    $endpoint = Read-PlainValue -Label 'Endpoint' -DefaultValue $savedEndpoint
     $apiKey = Read-ApiKey -ExistingValue $existingApiKey
-    $model = Read-PlainValue -Label 'Model' -DefaultValue $DefaultModel
+    $model = Read-PlainValue -Label 'Model' -DefaultValue $savedModel
     if ($Mode -eq 'custom-endpoint' -and (Test-CatalogContainsModel -Path $catalogSourcePath -Model $model)) {
         $modelDisplayName = $null
     }
@@ -722,7 +915,7 @@ else {
     else {
         $modelDisplayName = Read-PlainValue -Label 'Model display name' -DefaultValue $model
     }
-    $effort = Read-PlainValue -Label 'Reasoning effort' -DefaultValue $DefaultEffort
+    $effort = Read-PlainValue -Label 'Reasoning effort' -DefaultValue $savedEffort
 }
 
 Assert-Endpoint -Endpoint $endpoint
@@ -960,7 +1153,11 @@ function Install-FVCodexPortable {
     # Apply the user's single VS Code choice to the FVCodex build as well.
     $profileArg = "--profile=$Profile"
     $vsArg = if ($PatchFVCodexVSCode) { @() } else { @('--no-vscode') }
-    & node $fvcodexScript "--root=$scriptDirectory" '--mode=portable' '--no-launch' $vsArg $profileArg '--config-mode=account' '--account'
+    # Record the action so --status / doctor can tell an update from a first install.
+    $actionArg = if ($fvAction -eq 'update') { '--install-action=update' }
+                 elseif ($fvAction -eq 'reinstall') { '--install-action=reinstall' }
+                 else { '--install-action=install' }
+    & node $fvcodexScript "--root=$scriptDirectory" '--mode=portable' '--no-launch' $vsArg $profileArg '--config-mode=account' '--account' $actionArg
     if ($LASTEXITCODE -ne 0) {
         throw "FVCodex installation failed with exit code $LASTEXITCODE."
     }
