@@ -723,7 +723,7 @@ if ($Doctor) {
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*env_key\s*=\s*"CODEX_API_KEY"' -and
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*wire_api\s*=\s*"responses"' -and
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*supports_standalone_web_search\s*=\s*true' -and
-                $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*supports_websockets\s*=\s*false' -and
+                $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*supports_websockets\s*=\s*true' -and
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*requires_openai_auth\s*=\s*true' -and
                 $doctorConfig -cnotmatch '(?m)^\s*service_tier\s*=' -and
                 $doctorConfig -cnotmatch '(?m)^\s*model_catalog_json\s*='
@@ -858,7 +858,7 @@ else {
     $ProviderId = 'codex'
     $ProviderName = 'openai'
 }
-$ProviderWebsocketsValue = if ($Mode -eq 'account') { 'false' } else { $null }
+$ProviderWebsocketsValue = if ($Mode -eq 'account') { 'true' } else { $null }
 $ProviderRequiresAuthValue = if ($Mode -eq 'account') { 'true' } else { $null }
 
 $catalogSourcePath = $null
@@ -1021,12 +1021,22 @@ Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'wire_api'
 Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'supports_standalone_web_search' -EncodedValue 'true'
 if ($Mode -eq 'account') {
     Remove-TopLevelTomlValue -Lines $configLines -Key 'model_catalog_json'
+    # codex-lb client-setup: explicit catalog URL on the same origin as base_url, and
+    # api_key_model_discovery so the Codex app refreshes its model picker from codex-lb.
+    Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'model_catalog_url' -EncodedValue (ConvertTo-TomlBasicString (($endpoint.TrimEnd('/')) + '/models'))
+    if (@($configLines | Where-Object { $_ -match '^\s*features\s*(=|\.)' }).Count -gt 0) {
+        Write-Warning 'features is defined inline or with dotted keys; not adding api_key_model_discovery. Add it by hand.'
+    }
+    else {
+        Set-TableTomlValue -Lines $configLines -TableName 'features' -Key 'api_key_model_discovery' -EncodedValue 'true'
+    }
     Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'supports_websockets' -EncodedValue $ProviderWebsocketsValue
     Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'requires_openai_auth' -EncodedValue $ProviderRequiresAuthValue
 }
 else {
     Set-TopLevelTomlValue -Lines $configLines -Key 'model_catalog_json' -EncodedValue (ConvertTo-TomlBasicString $targetCatalogPath)
     Remove-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'supports_websockets'
+    Remove-TableTomlValue -Lines $configLines -TableName 'features' -Key 'api_key_model_discovery'
     Remove-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'requires_openai_auth'
 }
 

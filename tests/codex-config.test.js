@@ -1,0 +1,219 @@
+'use strict';
+/* Config-generation tests. Run: node --test tests/
+   They execute codex_install.sh and fvcodex-patch.js against throwaway
+   CODEX_HOME / HOME / APPDATA directories and assert on the generated
+   config.toml. codex_install.ps1 writes real Windows User environment
+   variables, so it is only checked statically (see the last describe block). */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const ENDPOINT = 'https://codex.finnvnoi.top/backend-api/codex';
+
+function tmpDir(label) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'newllm-' + label + '-'));
+}
+
+/* Minimal TOML reader: enough for the flat key = value files we generate. */
+function parseToml(text) {
+  const doc = { top: {}, tables: {}, headers: [] };
+  let cur = doc.top;
+  text.split(/\r?\n/).forEach(function (raw) {
+    const line = raw.replace(/\s+#.*$/, '').trim();
+    if (!line) return;
+    const h = line.match(/^\[([^\[\]]+)\]$/);
+    if (h) {
+      const name = h[1].trim();
+      doc.headers.push(name);
+      cur = doc.tables[name] = doc.tables[name] || {};
+      return;
+    }
+    const kv = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.*)$/);
+    if (!kv) return;
+    let v = kv[2].trim();
+    if (v === 'true') v = true;
+    else if (v === 'false') v = false;
+    else if (/^".*"$/.test(v)) v = v.slice(1, -1);
+    cur[kv[1]] = v;
+  });
+  return doc;
+}
+
+function runShell(mode, existingConfig) {
+  const home = tmpDir('sh-home');
+  const codexHome = path.join(home, '.codex');
+  fs.mkdirSync(codexHome, { recursive: true });
+  if (existingConfig != null) fs.writeFileSync(path.join(codexHome, 'config.toml'), existingConfig);
+  const env = Object.assign({}, process.env, {
+    HOME: home, CODEX_HOME: codexHome, SHELL: '/bin/bash', CODEX_API_KEY: 'sk-test-key'
+  });
+  const run = function (m) {
+    const argv = [path.join(ROOT, 'codex_install.sh'), '--mode', m || mode, '--non-interactive'];
+    const r = spawnSync('bash', argv, { env: env, encoding: 'utf8', cwd: ROOT });
+    assert.equal(r.status, 0, 'codex_install.sh failed: ' + r.stdout + r.stderr);
+  };
+  run();
+  return {
+    read: function () { return fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'); },
+    rerun: run,
+    switchTo: run,
+    doctor: function () {
+      return spawnSync('bash', [path.join(ROOT, 'codex_install.sh'), '--mode', mode, '--doctor'],
+        { env: env, encoding: 'utf8', cwd: ROOT });
+    }
+  };
+}
+
+function runPatch(configMode, existingConfig) {
+  const base = tmpDir('js');
+  const codexHome = path.join(base, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  if (existingConfig != null) fs.writeFileSync(path.join(codexHome, 'config.toml'), existingConfig);
+  const env = Object.assign({}, process.env, {
+    CODEX_HOME: codexHome, APPDATA: path.join(base, 'Roaming'), LOCALAPPDATA: path.join(base, 'Local'),
+    FVCODEX_SKIP_ENV: '1', CODEX_API_KEY: 'sk-test-key'
+  });
+  delete env.CODEX_BASE_URL;
+  delete env.OAIC_USAGE_BASE_URL;
+  const run = function (m) {
+    const argv = [path.join(ROOT, 'fvcodex-patch.js'), '--config', '--config-mode=' + (m || configMode),
+      '--no-vscode', '--base-url=https://codex.finnvnoi.top'];
+    const r = spawnSync(process.execPath, argv, { env: env, encoding: 'utf8', cwd: ROOT });
+    assert.equal(r.status, 0, 'fvcodex-patch.js failed: ' + r.stdout + r.stderr);
+  };
+  run();
+  return {
+    read: function () { return fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'); },
+    rerun: run,
+    switchTo: run
+  };
+}
+
+const IMPLEMENTATIONS = [
+  { name: 'codex_install.sh', run: runShell },
+  { name: 'fvcodex-patch.js', run: runPatch }
+];
+
+IMPLEMENTATIONS.forEach(function (impl) {
+  test.describe(impl.name + ' account mode follows codex-lb client-setup', function () {
+    test('writes the codex-lb provider keys', function () {
+      const cfg = parseToml(impl.run('account').read());
+      const p = cfg.tables['model_providers.codex'];
+      assert.ok(p, 'model_providers.codex table missing');
+      assert.equal(cfg.top.model_provider, 'codex');
+      assert.equal(p.name, 'openai');
+      assert.equal(p.base_url, ENDPOINT);
+      assert.equal(p.model_catalog_url, ENDPOINT + '/models');
+      assert.equal(p.wire_api, 'responses');
+      assert.equal(p.supports_websockets, true);
+      assert.equal(p.supports_standalone_web_search, true);
+      assert.equal(p.requires_openai_auth, true);
+      assert.equal(p.env_key, 'CODEX_API_KEY');
+      assert.equal(cfg.top.model_catalog_json, undefined, 'account mode must not set model_catalog_json');
+    });
+
+    test('enables features.api_key_model_discovery', function () {
+      const cfg = parseToml(impl.run('account').read());
+      assert.equal((cfg.tables.features || {}).api_key_model_discovery, true);
+    });
+
+    test('merges into an existing [features] table without duplicating it', function () {
+      const existing = 'model = "x"\n\n[features]\nfoo = true\napi_key_model_discovery = false\n\n[model_providers.codex]\nname = "openai"\nbase_url = "http://old"\n';
+      const cfg = parseToml(impl.run('account', existing).read());
+      assert.equal(cfg.headers.filter(function (h) { return h === 'features'; }).length, 1);
+      assert.equal(cfg.tables.features.foo, true, 'unrelated [features] key was lost');
+      assert.equal(cfg.tables.features.api_key_model_discovery, true);
+    });
+
+    test('does not create a duplicate features definition when features is an inline table', function () {
+      const text = impl.run('account', 'features = { foo = true }\n').read();
+      assert.equal(parseToml(text).headers.filter(function (h) { return h === 'features'; }).length, 0);
+      assert.match(text, /^features = \{ foo = true \}$/m);
+    });
+
+    test('replaces an existing provider table whose header has a trailing comment', function () {
+      const text = impl.run('account', '[model_providers.codex] # mine\nname = "openai"\nbase_url = "http://old"\n').read();
+      const cfg = parseToml(text);
+      assert.equal(cfg.headers.filter(function (h) { return h === 'model_providers.codex'; }).length, 1);
+      assert.equal(cfg.tables['model_providers.codex'].base_url, ENDPOINT);
+    });
+
+    test('is idempotent: second run does not duplicate tables or keys', function () {
+      const r = impl.run('account');
+      const first = r.read();
+      r.rerun();
+      const text = r.read();
+      assert.equal(text, first, 'second run changed the config');
+      const cfg = parseToml(text);
+      assert.equal(cfg.headers.filter(function (h) { return h === 'features'; }).length, 1);
+      assert.equal(cfg.headers.filter(function (h) { return h === 'model_providers.codex'; }).length, 1);
+      assert.equal((text.match(/^\s*model_catalog_url\s*=/gm) || []).length, 1);
+    });
+  });
+
+  test.describe(impl.name + ' custom-endpoint mode is unchanged', function () {
+    test('switching account -> custom-endpoint leaves no codex-lb discovery keys behind', function () {
+      const r = impl.run('account');
+      r.switchTo('custom-endpoint');
+      const cfg = parseToml(r.read());
+      const p = cfg.tables['model_providers.codex'];
+      assert.equal((cfg.tables.features || {}).api_key_model_discovery, undefined);
+      assert.equal(p.model_catalog_url, undefined);
+      assert.equal(p.supports_websockets, undefined);
+      assert.equal(p.requires_openai_auth, undefined);
+      assert.ok(cfg.top.model_catalog_json, 'custom mode must set model_catalog_json');
+    });
+
+    test('keeps unrelated [features] keys when switching to custom-endpoint', function () {
+      const r = impl.run('account', '[features]\nfoo = true\n');
+      r.switchTo('custom-endpoint');
+      assert.equal(parseToml(r.read()).tables.features.foo, true);
+    });
+
+    test('keeps the local catalog and does not add codex-lb discovery keys', function () {
+      const cfg = parseToml(impl.run('custom-endpoint').read());
+      const p = cfg.tables['model_providers.codex'];
+      assert.ok(cfg.top.model_catalog_json, 'model_catalog_json missing');
+      assert.equal(p.base_url, ENDPOINT);
+      assert.equal(p.model_catalog_url, undefined);
+      assert.equal(p.requires_openai_auth, undefined);
+      assert.equal((cfg.tables.features || {}).api_key_model_discovery, undefined);
+    });
+  });
+});
+
+test.describe('codex_install.sh custom-endpoint keeps a user-owned model_catalog_url', function () {
+  test('does not drop a catalog URL that is not the one the installer generates', function () {
+    const text = runShell('custom-endpoint', '[model_providers.codex]\nmodel_catalog_url = "https://other.example/catalog.json"\n').read();
+    assert.equal(parseToml(text).tables['model_providers.codex'].model_catalog_url, 'https://other.example/catalog.json');
+  });
+});
+
+test.describe('codex_install.sh --doctor agrees with the generated config', function () {
+  test('account mode install passes its own doctor check', function () {
+    const r = runShell('account').doctor();
+    assert.equal(r.status, 0, 'doctor rejected a fresh account install:\n' + r.stdout + r.stderr);
+    assert.match(r.stdout, /configured for native-catalog mode/);
+  });
+});
+
+test.describe('codex_install.ps1 (static check; running it would write real User env vars)', function () {
+  const ps1 = fs.readFileSync(path.join(ROOT, 'codex_install.ps1'), 'utf8');
+
+  test('account mode enables websockets', function () {
+    assert.match(ps1, /\$ProviderWebsocketsValue\s*=\s*if\s*\(\$Mode -eq 'account'\)\s*\{\s*'true'\s*\}/);
+  });
+  test('doctor check expects websockets = true', function () {
+    assert.match(ps1, /supports_websockets\\s\*=\\s\*true/);
+    assert.doesNotMatch(ps1, /supports_websockets\\s\*=\\s\*false/);
+  });
+  test('writes model_catalog_url and features.api_key_model_discovery', function () {
+    assert.match(ps1, /-Key 'model_catalog_url'/);
+    assert.match(ps1, /-TableName 'features' -Key 'api_key_model_discovery' -EncodedValue 'true'/);
+  });
+});

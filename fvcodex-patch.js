@@ -708,13 +708,65 @@ function tomlSet(text, updates) {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
 }
 
+// Set one key inside a table, keeping every other key in it. Creates the table
+// at the end of the file when it does not exist yet.
+function tomlSetTableKey(text, tableName, key, value) {
+  const lines = String(text || '').split(/\r?\n/);
+  const inline = new RegExp('^\\s*' + tableName.replace(/\./g, '\\.') + '\\s*(=|\\.)');
+  if (lines.some(function (l) { return inline.test(l); })) {
+    warn('"' + tableName + '" is defined inline or with dotted keys; not adding ' + key + '. Add it by hand.');
+    return String(text || '');
+  }
+  const keyRe = new RegExp('^\\s*' + key + '\\s*=');
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^\s*\[([^\[\]][^\]]*)\]\s*(#.*)?$/);
+    if (m && m[1].trim() === tableName) { start = i; break; }
+  }
+  if (start < 0) {
+    while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+    if (lines.length) lines.push('');
+    lines.push('[' + tableName + ']', key + ' = ' + value);
+    return lines.join('\n') + '\n';
+  }
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*\[/.test(lines[i])) { end = i; break; }
+  }
+  for (let i = start + 1; i < end; i++) {
+    if (keyRe.test(lines[i])) { lines[i] = key + ' = ' + value; return lines.join('\n'); }
+  }
+  let at = end;
+  while (at > start + 1 && lines[at - 1].trim() === '') at--;
+  lines.splice(at, 0, key + ' = ' + value);
+  return lines.join('\n');
+}
+
+// Remove one key from a table; drop the table when nothing else is left in it.
+function tomlRemoveTableKey(text, tableName, key) {
+  const lines = String(text || '').split(/\r?\n/);
+  const keyRe = new RegExp('^\\s*' + key + '\\s*=');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const m = lines[i].match(/^\s*\[([^\[\]][^\]]*)\]\s*(#.*)?$/);
+    if (!m || m[1].trim() !== tableName) { out.push(lines[i++]); continue; }
+    let end = i + 1;
+    while (end < lines.length && !/^\s*\[/.test(lines[end])) end++;
+    const body = lines.slice(i + 1, end).filter(function (l) { return !keyRe.test(l); });
+    if (body.some(function (l) { return l.trim() !== ''; })) { out.push(lines[i]); body.forEach(function (l) { out.push(l); }); }
+    i = end;
+  }
+  return out.join('\n');
+}
+
 function tomlReplaceTable(text, tableName, bodyLines) {
   const lines = String(text || '').split(/\r?\n/);
   const out = [];
   let skip = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const m = line.match(/^\s*\[([^\[\]][^\]]*)\]\s*$/);
+    const m = line.match(/^\s*\[([^\[\]][^\]]*)\]\s*(#.*)?$/);
     if (m) skip = (m[1].trim() === tableName);
     if (!skip) out.push(line);
   }
@@ -766,7 +818,17 @@ function configure() {
     'supports_standalone_web_search = true'
   ];
   if (CONFIG_MODE === 'account') {
-    providerLines.push('supports_websockets = false', 'requires_openai_auth = true');
+    // Follows https://soju06.github.io/codex-lb/client-setup/ : explicit catalog URL on the
+    // same origin as base_url, websockets on, and api_key_model_discovery so the Codex app
+    // refreshes its model picker from codex-lb instead of the bundled catalog.
+    providerLines.push(
+      'model_catalog_url = ' + tomlStr(endpoint + '/models'),
+      'supports_websockets = true',
+      'requires_openai_auth = true'
+    );
+    text = tomlSetTableKey(text, 'features', 'api_key_model_discovery', 'true');
+  } else {
+    text = tomlRemoveTableKey(text, 'features', 'api_key_model_discovery');
   }
   text = tomlReplaceTable(text, 'model_providers.codex', providerLines);
   fs.writeFileSync(cfgPath, text);
