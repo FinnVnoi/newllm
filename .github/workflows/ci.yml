@@ -50,3 +50,6 @@ jobs:
 
       - name: Check shell scripts
         run: bash -n codex_install.sh codex_uninstall.sh
+
+      - name: Config generation tests
+        run: node --test "tests/*.test.js"

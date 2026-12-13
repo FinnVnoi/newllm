@@ -396,9 +396,13 @@ name = "openai"
 base_url = "https://codex.finnvnoi.top/backend-api/codex"
 env_key = "CODEX_API_KEY"
 wire_api = "responses"
+model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
-supports_websockets = false
+supports_websockets = true
 requires_openai_auth = true
+
+[features]
+api_key_model_discovery = true
 ```
 
 The provider capability allows Codex to use a compatible standalone web-search endpoint. To request live search explicitly, also set `web_search = "live"` in the top-level config. The provider, selected model, runtime, and workspace policy must support the feature.
@@ -561,9 +565,13 @@ name = "openai"
 base_url = "https://codex.finnvnoi.top/backend-api/codex"
 env_key = "CODEX_API_KEY"
 wire_api = "responses"
+model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
-supports_websockets = false
+supports_websockets = true
 requires_openai_auth = true
+
+[features]
+api_key_model_discovery = true
 ```
 
 Capability `supports_standalone_web_search = true` cho phép Codex dùng endpoint tìm kiếm độc lập tương thích. Muốn yêu cầu tìm kiếm live, hãy thêm `web_search = "live"` ở cấp config; provider, model, runtime và policy của workspace vẫn phải hỗ trợ tính năng này.

@@ -350,8 +350,10 @@ write_config() {
     provider_env_line="env_key = $(toml_quote "$API_KEY_VARIABLE")"
     provider_wire_line="wire_api = $(toml_quote 'responses')"
     provider_web_search_line='supports_standalone_web_search = true'
-    provider_websocket_line='supports_websockets = false'
+    provider_websocket_line='supports_websockets = true'
     provider_auth_line='requires_openai_auth = true'
+    # codex-lb client-setup: explicit catalog URL on the same origin as base_url.
+    provider_catalog_url_line="model_catalog_url = $(toml_quote "${ENDPOINT%/}/models")"
     config_input="$CONFIG_PATH"
     [ -f "$config_input" ] || config_input='/dev/null'
     config_temporary_path="$(mktemp "$CODEX_HOME_PATH/.config.toml.XXXXXX")"
@@ -366,6 +368,7 @@ write_config() {
     PROVIDER_WIRE_LINE="$provider_wire_line" \
     PROVIDER_WEB_SEARCH_LINE="$provider_web_search_line" \
     PROVIDER_WEBSOCKET_LINE="$provider_websocket_line" \
+    PROVIDER_CATALOG_URL_LINE="$provider_catalog_url_line" \
     PROVIDER_AUTH_LINE="$provider_auth_line" \
     INSTALL_MODE="$MODE" \
     PROVIDER_ID="$PROVIDER_ID" \
@@ -382,6 +385,7 @@ write_config() {
             if (!seen_provider_env) print ENVIRON["PROVIDER_ENV_LINE"]
             if (!seen_provider_wire) print ENVIRON["PROVIDER_WIRE_LINE"]
             if (!seen_provider_web_search) print ENVIRON["PROVIDER_WEB_SEARCH_LINE"]
+            if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_catalog_url) print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
             if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_websocket) print ENVIRON["PROVIDER_WEBSOCKET_LINE"]
             if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_auth) print ENVIRON["PROVIDER_AUTH_LINE"]
         }
@@ -465,6 +469,15 @@ write_config() {
                     seen_provider_web_search = 1
                     next
                 }
+                if (line ~ /^[[:space:]]*model_catalog_url[[:space:]]*=/) {
+                    if (ENVIRON["INSTALL_MODE"] == "account") {
+                        if (!seen_provider_catalog_url) print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
+                        seen_provider_catalog_url = 1
+                        next
+                    }
+                    # custom-endpoint: remove only the line a previous account install generated
+                    if (line == ENVIRON["PROVIDER_CATALOG_URL_LINE"]) next
+                }
                 if (line ~ /^[[:space:]]*supports_websockets[[:space:]]*=/) {
                     if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_websocket) print ENVIRON["PROVIDER_WEBSOCKET_LINE"]
                     seen_provider_websocket = 1
@@ -494,6 +507,7 @@ write_config() {
                 print ENVIRON["PROVIDER_WIRE_LINE"]
                 print ENVIRON["PROVIDER_WEB_SEARCH_LINE"]
                 if (ENVIRON["INSTALL_MODE"] == "account") {
+                    print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
                     print ENVIRON["PROVIDER_WEBSOCKET_LINE"]
                     print ENVIRON["PROVIDER_AUTH_LINE"]
                 }
@@ -507,6 +521,81 @@ write_config() {
     else
         mv -f "$config_temporary_path" "$CONFIG_PATH"
     fi
+}
+
+# Set KEY = VALUE inside [TABLE], keeping the other keys in that table.
+# Creates the table at the end of the file when it is missing.
+set_table_key() {
+    if [ -f "$CONFIG_PATH" ] && grep -Eq "^[[:space:]]*$1[[:space:]]*(=|\\.)" "$CONFIG_PATH"; then
+        printf 'Warning: "%s" is defined inline or with dotted keys in %s; not adding %s. Add it by hand.\n' "$1" "$CONFIG_PATH" "$2" >&2
+        return 0
+    fi
+    table_temporary_path="$(mktemp "$CODEX_HOME_PATH/.config-table.XXXXXX")"
+    TABLE="$1" KEY="$2" VALUE="$3" LC_ALL=C awk '
+        function flush_pending() {
+            if (in_table && !done) { print ENVIRON["KEY"] " = " ENVIRON["VALUE"]; done = 1 }
+        }
+        BEGIN { in_table = 0; done = 0; found = 0 }
+        /^[[:space:]]*[[]/ {
+            flush_pending()
+            header = $0
+            sub(/^[[:space:]]*[[][[:space:]]*/, "", header)
+            sub(/[[:space:]]*[]][[:space:]]*(#.*)?$/, "", header)
+            in_table = (header == ENVIRON["TABLE"])
+            if (in_table) found = 1
+            print
+            next
+        }
+        in_table && $0 ~ ("^[[:space:]]*" ENVIRON["KEY"] "[[:space:]]*=") {
+            if (!done) { print ENVIRON["KEY"] " = " ENVIRON["VALUE"]; done = 1 }
+            next
+        }
+        { print }
+        END {
+            flush_pending()
+            if (!found) {
+                print ""
+                print "[" ENVIRON["TABLE"] "]"
+                print ENVIRON["KEY"] " = " ENVIRON["VALUE"]
+            }
+        }
+    ' "$CONFIG_PATH" > "$table_temporary_path"
+    cp "$table_temporary_path" "$CONFIG_PATH"
+    rm -f "$table_temporary_path"
+}
+
+# Remove KEY from [TABLE] (and drop the table if that leaves it empty).
+remove_table_key() {
+    [ -f "$CONFIG_PATH" ] || return 0
+    table_temporary_path="$(mktemp "$CODEX_HOME_PATH/.config-table.XXXXXX")"
+    TABLE="$1" KEY="$2" LC_ALL=C awk '
+        function flush_table() {
+            if (!in_table) return
+            if (kept > 0) { for (i = 0; i < n; i++) print buf[i] }
+            n = 0; kept = 0
+        }
+        BEGIN { in_table = 0; n = 0; kept = 0 }
+        /^[[:space:]]*[[]/ {
+            flush_table()
+            header = $0
+            sub(/^[[:space:]]*[[][[:space:]]*/, "", header)
+            sub(/[[:space:]]*[]][[:space:]]*(#.*)?$/, "", header)
+            in_table = (header == ENVIRON["TABLE"])
+            if (in_table) { n = 0; buf[n++] = $0; kept = 0; next }
+            print
+            next
+        }
+        in_table {
+            if ($0 ~ ("^[[:space:]]*" ENVIRON["KEY"] "[[:space:]]*=")) next
+            buf[n++] = $0
+            if ($0 ~ /[^[:space:]]/) kept++
+            next
+        }
+        { print }
+        END { flush_table() }
+    ' "$CONFIG_PATH" > "$table_temporary_path"
+    cp "$table_temporary_path" "$CONFIG_PATH"
+    rm -f "$table_temporary_path"
 }
 
 write_environment_file() {
@@ -636,7 +725,7 @@ run_doctor() {
 
     if [ "$MODE" = 'account' ] && [ -f "$CONFIG_PATH" ] &&
         grep -Eq '^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"codex"' "$CONFIG_PATH" &&
-        awk '/^[[:space:]]*\[model_providers\.codex\][[:space:]]*$/ { provider=1; next } /^[[:space:]]*\[/ { provider=0 } provider && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"openai"/ { name=1 } provider && /^[[:space:]]*base_url[[:space:]]*=[[:space:]]*"https?:\/\// { url=1 } provider && /^[[:space:]]*env_key[[:space:]]*=[[:space:]]*"CODEX_API_KEY"/ { key=1 } provider && /^[[:space:]]*wire_api[[:space:]]*=[[:space:]]*"responses"/ { wire=1 } provider && /^[[:space:]]*supports_websockets[[:space:]]*=[[:space:]]*false/ { ws=1 } provider && /^[[:space:]]*requires_openai_auth[[:space:]]*=[[:space:]]*true/ { auth=1 } END { exit !(name && url && key && wire && ws && auth) }' "$CONFIG_PATH" &&
+        awk '/^[[:space:]]*\[model_providers\.codex\][[:space:]]*$/ { provider=1; next } /^[[:space:]]*\[/ { provider=0 } provider && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"openai"/ { name=1 } provider && /^[[:space:]]*base_url[[:space:]]*=[[:space:]]*"https?:\/\// { url=1 } provider && /^[[:space:]]*env_key[[:space:]]*=[[:space:]]*"CODEX_API_KEY"/ { key=1 } provider && /^[[:space:]]*wire_api[[:space:]]*=[[:space:]]*"responses"/ { wire=1 } provider && /^[[:space:]]*supports_websockets[[:space:]]*=[[:space:]]*true/ { ws=1 } provider && /^[[:space:]]*requires_openai_auth[[:space:]]*=[[:space:]]*true/ { auth=1 } END { exit !(name && url && key && wire && ws && auth) }' "$CONFIG_PATH" &&
         ! grep -Eq '^[[:space:]]*service_tier[[:space:]]*=' "$CONFIG_PATH" &&
         ! grep -Eq '^[[:space:]]*model_catalog_json[[:space:]]*=' "$CONFIG_PATH"; then
         printf 'Codex provider config: configured for native-catalog mode\n'
@@ -816,6 +905,11 @@ else
     remove_provider_table 'CODEX'
 fi
 write_config
+if [ "$MODE" = 'account' ]; then
+    set_table_key 'features' 'api_key_model_discovery' 'true'
+else
+    remove_table_key 'features' 'api_key_model_discovery'
+fi
 
 if [ "$MODE" = 'custom-endpoint' ]; then
     catalog_temporary_path="$(mktemp "$CODEX_HOME_PATH/.catalog.XXXXXX")"
