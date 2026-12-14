@@ -382,6 +382,9 @@ base_url = "https://codex.finnvnoi.top/backend-api/codex"
 env_key = "CODEX_API_KEY"
 wire_api = "responses"
 supports_standalone_web_search = true
+request_max_retries = 6
+stream_max_retries = 10
+stream_idle_timeout_ms = 600000
 ```
 
 `account` mode writes the following provider shape instead. The endpoint, API key variable, model, and reasoning effort are still selected by the installer:
@@ -400,10 +403,15 @@ model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
 supports_websockets = false
 requires_openai_auth = true
+request_max_retries = 6
+stream_max_retries = 10
+stream_idle_timeout_ms = 600000
 
 [features]
 api_key_model_discovery = true
 ```
+
+`request_max_retries`, `stream_max_retries` and `stream_idle_timeout_ms` are written in both modes. They make Codex retry a dropped stream more times and wait up to 10 minutes of silence before giving up, which reduces the `Reconnecting n/5` / `stream closed before response.completed` errors on long or slow turns. They do not fix a gateway that is slow or cuts connections; check the reverse proxy for that.
 
 The provider capability allows Codex to use a compatible standalone web-search endpoint. To request live search explicitly, also set `web_search = "live"` in the top-level config. The provider, selected model, runtime, and workspace policy must support the feature.
 
@@ -551,6 +559,9 @@ base_url = "https://codex.finnvnoi.top/backend-api/codex"
 env_key = "CODEX_API_KEY"
 wire_api = "responses"
 supports_standalone_web_search = true
+request_max_retries = 6
+stream_max_retries = 10
+stream_idle_timeout_ms = 600000
 ```
 
 Mode `account` ghi provider theo dạng sau; endpoint, API key, model và reasoning effort vẫn do installer hỏi giống mode còn lại:
@@ -569,10 +580,15 @@ model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
 supports_websockets = false
 requires_openai_auth = true
+request_max_retries = 6
+stream_max_retries = 10
+stream_idle_timeout_ms = 600000
 
 [features]
 api_key_model_discovery = true
 ```
+
+`request_max_retries`, `stream_max_retries` và `stream_idle_timeout_ms` được ghi ở cả hai mode. Chúng giúp Codex thử lại stream bị đứt nhiều lần hơn và chờ tối đa 10 phút im lặng trước khi bỏ cuộc, giảm lỗi `Reconnecting n/5` / `stream closed before response.completed` ở các lượt dài hoặc chậm. Chúng không sửa được gateway chậm hoặc bị cắt kết nối; cần kiểm tra reverse proxy cho trường hợp đó.
 
 Capability `supports_standalone_web_search = true` cho phép Codex dùng endpoint tìm kiếm độc lập tương thích. Muốn yêu cầu tìm kiếm live, hãy thêm `web_search = "live"` ở cấp config; provider, model, runtime và policy của workspace vẫn phải hỗ trợ tính năng này.
 

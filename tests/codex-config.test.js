@@ -94,6 +94,14 @@ function runPatch(configMode, existingConfig) {
   };
 }
 
+const RETRY_KEYS = { request_max_retries: '6', stream_max_retries: '10', stream_idle_timeout_ms: '600000' };
+
+function assertRetryKeys(p) {
+  Object.keys(RETRY_KEYS).forEach(function (k) {
+    assert.equal(p[k], RETRY_KEYS[k], k + ' should be ' + RETRY_KEYS[k]);
+  });
+}
+
 const IMPLEMENTATIONS = [
   { name: 'codex_install.sh', run: runShell },
   { name: 'fvcodex-patch.js', run: runPatch }
@@ -115,6 +123,17 @@ IMPLEMENTATIONS.forEach(function (impl) {
       assert.equal(p.requires_openai_auth, true);
       assert.equal(p.env_key, 'CODEX_API_KEY');
       assert.equal(cfg.top.model_catalog_json, undefined, 'account mode must not set model_catalog_json');
+    });
+
+    test('writes the stream retry and idle-timeout keys', function () {
+      assertRetryKeys(parseToml(impl.run('account').read()).tables['model_providers.codex']);
+    });
+
+    test('overwrites stale retry values and does not duplicate them', function () {
+      const existing = '[model_providers.codex]\nstream_max_retries = 2\nrequest_max_retries = 1\n';
+      const text = impl.run('account', existing).read();
+      assertRetryKeys(parseToml(text).tables['model_providers.codex']);
+      assert.equal((text.match(/^\s*stream_max_retries\s*=/gm) || []).length, 1);
     });
 
     test('enables features.api_key_model_discovery', function () {
@@ -157,6 +176,16 @@ IMPLEMENTATIONS.forEach(function (impl) {
   });
 
   test.describe(impl.name + ' custom-endpoint mode is unchanged', function () {
+    test('also gets the stream retry and idle-timeout keys', function () {
+      assertRetryKeys(parseToml(impl.run('custom-endpoint').read()).tables['model_providers.codex']);
+    });
+
+    test('keeps the retry keys when switching account -> custom-endpoint', function () {
+      const r = impl.run('account');
+      r.switchTo('custom-endpoint');
+      assertRetryKeys(parseToml(r.read()).tables['model_providers.codex']);
+    });
+
     test('switching account -> custom-endpoint leaves no codex-lb discovery keys behind', function () {
       const r = impl.run('account');
       r.switchTo('custom-endpoint');
@@ -211,6 +240,11 @@ test.describe('codex_install.ps1 (static check; running it would write real User
   test('doctor check expects websockets = false', function () {
     assert.match(ps1, /supports_websockets\\s\*=\\s\*false/);
     assert.doesNotMatch(ps1, /supports_websockets\\s\*=\\s\*true/);
+  });
+  test('writes the stream retry keys for both modes', function () {
+    ['request_max_retries', 'stream_max_retries', 'stream_idle_timeout_ms'].forEach(function (k) {
+      assert.match(ps1, new RegExp("-TableName \\$providerTable -Key '" + k + "'"));
+    });
   });
   test('writes model_catalog_url and features.api_key_model_discovery', function () {
     assert.match(ps1, /-Key 'model_catalog_url'/);

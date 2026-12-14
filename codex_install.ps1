@@ -1019,6 +1019,10 @@ Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'base_url'
 Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'env_key' -EncodedValue (ConvertTo-TomlBasicString $ApiKeyVariable)
 Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'wire_api' -EncodedValue (ConvertTo-TomlBasicString 'responses')
 Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'supports_standalone_web_search' -EncodedValue 'true'
+# Keep long or slow streams from tripping "Reconnecting n/5": more retries and a 10 minute idle timeout.
+Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'request_max_retries' -EncodedValue '6'
+Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'stream_max_retries' -EncodedValue '10'
+Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'stream_idle_timeout_ms' -EncodedValue '600000'
 if ($Mode -eq 'account') {
     Remove-TopLevelTomlValue -Lines $configLines -Key 'model_catalog_json'
     # codex-lb client-setup: explicit catalog URL on the same origin as base_url, and

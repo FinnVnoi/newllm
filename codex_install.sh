@@ -905,6 +905,10 @@ else
     remove_provider_table 'CODEX'
 fi
 write_config
+# Keep long or slow streams from tripping "Reconnecting n/5": more retries and a 10 minute idle timeout.
+set_table_key "model_providers.$PROVIDER_ID" 'request_max_retries' '6'
+set_table_key "model_providers.$PROVIDER_ID" 'stream_max_retries' '10'
+set_table_key "model_providers.$PROVIDER_ID" 'stream_idle_timeout_ms' '600000'
 if [ "$MODE" = 'account' ]; then
     set_table_key 'features' 'api_key_model_discovery' 'true'
 else
