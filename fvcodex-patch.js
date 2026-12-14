@@ -819,11 +819,11 @@ function configure() {
   ];
   if (CONFIG_MODE === 'account') {
     // Follows https://soju06.github.io/codex-lb/client-setup/ : explicit catalog URL on the
-    // same origin as base_url, websockets on, and api_key_model_discovery so the Codex app
+    // same origin as base_url, and api_key_model_discovery so the Codex app
     // refreshes its model picker from codex-lb instead of the bundled catalog.
     providerLines.push(
       'model_catalog_url = ' + tomlStr(endpoint + '/models'),
-      'supports_websockets = true',
+      'supports_websockets = false',
       'requires_openai_auth = true'
     );
     text = tomlSetTableKey(text, 'features', 'api_key_model_discovery', 'true');

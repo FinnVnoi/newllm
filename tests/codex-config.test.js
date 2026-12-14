@@ -110,7 +110,7 @@ IMPLEMENTATIONS.forEach(function (impl) {
       assert.equal(p.base_url, ENDPOINT);
       assert.equal(p.model_catalog_url, ENDPOINT + '/models');
       assert.equal(p.wire_api, 'responses');
-      assert.equal(p.supports_websockets, true);
+      assert.equal(p.supports_websockets, false);
       assert.equal(p.supports_standalone_web_search, true);
       assert.equal(p.requires_openai_auth, true);
       assert.equal(p.env_key, 'CODEX_API_KEY');
@@ -205,12 +205,12 @@ test.describe('codex_install.sh --doctor agrees with the generated config', func
 test.describe('codex_install.ps1 (static check; running it would write real User env vars)', function () {
   const ps1 = fs.readFileSync(path.join(ROOT, 'codex_install.ps1'), 'utf8');
 
-  test('account mode enables websockets', function () {
-    assert.match(ps1, /\$ProviderWebsocketsValue\s*=\s*if\s*\(\$Mode -eq 'account'\)\s*\{\s*'true'\s*\}/);
+  test('account mode keeps websockets off', function () {
+    assert.match(ps1, /\$ProviderWebsocketsValue\s*=\s*if\s*\(\$Mode -eq 'account'\)\s*\{\s*'false'\s*\}/);
   });
-  test('doctor check expects websockets = true', function () {
-    assert.match(ps1, /supports_websockets\\s\*=\\s\*true/);
-    assert.doesNotMatch(ps1, /supports_websockets\\s\*=\\s\*false/);
+  test('doctor check expects websockets = false', function () {
+    assert.match(ps1, /supports_websockets\\s\*=\\s\*false/);
+    assert.doesNotMatch(ps1, /supports_websockets\\s\*=\\s\*true/);
   });
   test('writes model_catalog_url and features.api_key_model_discovery', function () {
     assert.match(ps1, /-Key 'model_catalog_url'/);

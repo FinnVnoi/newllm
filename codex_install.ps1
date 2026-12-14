@@ -723,7 +723,7 @@ if ($Doctor) {
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*env_key\s*=\s*"CODEX_API_KEY"' -and
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*wire_api\s*=\s*"responses"' -and
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*supports_standalone_web_search\s*=\s*true' -and
-                $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*supports_websockets\s*=\s*true' -and
+                $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*supports_websockets\s*=\s*false' -and
                 $accountProvider.Groups['body'].Value -cmatch '(?m)^\s*requires_openai_auth\s*=\s*true' -and
                 $doctorConfig -cnotmatch '(?m)^\s*service_tier\s*=' -and
                 $doctorConfig -cnotmatch '(?m)^\s*model_catalog_json\s*='
@@ -858,7 +858,7 @@ else {
     $ProviderId = 'codex'
     $ProviderName = 'openai'
 }
-$ProviderWebsocketsValue = if ($Mode -eq 'account') { 'true' } else { $null }
+$ProviderWebsocketsValue = if ($Mode -eq 'account') { 'false' } else { $null }
 $ProviderRequiresAuthValue = if ($Mode -eq 'account') { 'true' } else { $null }
 
 $catalogSourcePath = $null
