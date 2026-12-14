@@ -350,7 +350,7 @@ write_config() {
     provider_env_line="env_key = $(toml_quote "$API_KEY_VARIABLE")"
     provider_wire_line="wire_api = $(toml_quote 'responses')"
     provider_web_search_line='supports_standalone_web_search = true'
-    provider_websocket_line='supports_websockets = true'
+    provider_websocket_line='supports_websockets = false'
     provider_auth_line='requires_openai_auth = true'
     # codex-lb client-setup: explicit catalog URL on the same origin as base_url.
     provider_catalog_url_line="model_catalog_url = $(toml_quote "${ENDPOINT%/}/models")"
@@ -725,7 +725,7 @@ run_doctor() {
 
     if [ "$MODE" = 'account' ] && [ -f "$CONFIG_PATH" ] &&
         grep -Eq '^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"codex"' "$CONFIG_PATH" &&
-        awk '/^[[:space:]]*\[model_providers\.codex\][[:space:]]*$/ { provider=1; next } /^[[:space:]]*\[/ { provider=0 } provider && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"openai"/ { name=1 } provider && /^[[:space:]]*base_url[[:space:]]*=[[:space:]]*"https?:\/\// { url=1 } provider && /^[[:space:]]*env_key[[:space:]]*=[[:space:]]*"CODEX_API_KEY"/ { key=1 } provider && /^[[:space:]]*wire_api[[:space:]]*=[[:space:]]*"responses"/ { wire=1 } provider && /^[[:space:]]*supports_websockets[[:space:]]*=[[:space:]]*true/ { ws=1 } provider && /^[[:space:]]*requires_openai_auth[[:space:]]*=[[:space:]]*true/ { auth=1 } END { exit !(name && url && key && wire && ws && auth) }' "$CONFIG_PATH" &&
+        awk '/^[[:space:]]*\[model_providers\.codex\][[:space:]]*$/ { provider=1; next } /^[[:space:]]*\[/ { provider=0 } provider && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"openai"/ { name=1 } provider && /^[[:space:]]*base_url[[:space:]]*=[[:space:]]*"https?:\/\// { url=1 } provider && /^[[:space:]]*env_key[[:space:]]*=[[:space:]]*"CODEX_API_KEY"/ { key=1 } provider && /^[[:space:]]*wire_api[[:space:]]*=[[:space:]]*"responses"/ { wire=1 } provider && /^[[:space:]]*supports_websockets[[:space:]]*=[[:space:]]*false/ { ws=1 } provider && /^[[:space:]]*requires_openai_auth[[:space:]]*=[[:space:]]*true/ { auth=1 } END { exit !(name && url && key && wire && ws && auth) }' "$CONFIG_PATH" &&
         ! grep -Eq '^[[:space:]]*service_tier[[:space:]]*=' "$CONFIG_PATH" &&
         ! grep -Eq '^[[:space:]]*model_catalog_json[[:space:]]*=' "$CONFIG_PATH"; then
         printf 'Codex provider config: configured for native-catalog mode\n'

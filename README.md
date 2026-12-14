@@ -398,7 +398,7 @@ env_key = "CODEX_API_KEY"
 wire_api = "responses"
 model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
-supports_websockets = true
+supports_websockets = false
 requires_openai_auth = true
 
 [features]
@@ -567,7 +567,7 @@ env_key = "CODEX_API_KEY"
 wire_api = "responses"
 model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
-supports_websockets = true
+supports_websockets = false
 requires_openai_auth = true
 
 [features]
