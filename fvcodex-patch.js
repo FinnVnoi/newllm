@@ -815,7 +815,11 @@ function configure() {
     'base_url = ' + tomlStr(endpoint),
     'env_key = "CODEX_API_KEY"',
     'wire_api = "responses"',
-    'supports_standalone_web_search = true'
+    'supports_standalone_web_search = true',
+    // Keep long or slow streams from tripping "Reconnecting n/5".
+    'request_max_retries = 6',
+    'stream_max_retries = 10',
+    'stream_idle_timeout_ms = 600000'
   ];
   if (CONFIG_MODE === 'account') {
     // Follows https://soju06.github.io/codex-lb/client-setup/ : explicit catalog URL on the
