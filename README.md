@@ -218,6 +218,9 @@ Cross-platform installers for configuring a FinnVnoi Codex endpoint in one of tw
 - Windows: `codex_install.ps1` / `codex_uninstall.ps1`
 - Linux and macOS, including Bash, Zsh, and Fish: `codex_install.sh` / `codex_uninstall.sh`
 - Bundled catalog: `legacy_direct_model_catalog.json`
+  - Includes `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, the earlier `gpt-6*` / `gpt-5.6-*` models and `gpt-5.5`.
+  - Every `gpt-*` entry offers Fast mode (`priority` tier, 1.5x speed, increased usage) and the thinking levels `low`, `medium`, `high`, `xhigh`, `max`, `ultra` (`gpt-6.1-terra` also keeps `none`).
+  - The Fast and thinking entries are client-side declarations that make Codex show those options; whether the upstream account honours them is up to the endpoint.
 
 The default values match the repository owner's setup:
 
@@ -399,7 +402,6 @@ name = "openai"
 base_url = "https://codex.finnvnoi.top/backend-api/codex"
 env_key = "CODEX_API_KEY"
 wire_api = "responses"
-model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
 supports_websockets = false
 requires_openai_auth = true
@@ -408,12 +410,14 @@ stream_max_retries = 10
 stream_idle_timeout_ms = 600000
 
 [features]
-api_key_model_discovery = true
+api_key_model_discovery = false
 ```
 
 `request_max_retries`, `stream_max_retries` and `stream_idle_timeout_ms` are written in both modes. They make Codex retry a dropped stream more times and wait up to 10 minutes of silence before giving up, which reduces the `Reconnecting n/5` / `stream closed before response.completed` errors on long or slow turns. They do not fix a gateway that is slow or cuts connections; check the reverse proxy for that.
 
 The provider capability allows Codex to use a compatible standalone web-search endpoint. To request live search explicitly, also set `web_search = "live"` in the top-level config. The provider, selected model, runtime, and workspace policy must support the feature.
+
+**Fetching the model list (account mode).** The installer asks `Fetch the model list from the API? [y/N]` (default No). With **No**, `model_catalog_url` is not written and `[features] api_key_model_discovery = false`, so Codex uses its own native catalog. With **Yes**, it writes `model_catalog_url = "<endpoint>/models"` under `[model_providers.codex]` and `api_key_model_discovery = true`, so Codex reads the model list from the endpoint, and then asks `Context window override`. Enter a number such as `200000` to write a top-level `model_context_window = 200000`; leave it blank to write nothing and keep the value the endpoint reports (for example 272000 for `gpt-5.6-sol`, 128000 for the `gpt-6.*` models on `codex.finnvnoi.top`). A blank answer never overwrites a `model_context_window` you set by hand. Codex clamps the value to the model's `max_context_window`, so a number above what the endpoint allows has no effect. Scripted: `--fetch-models [--context-window N]` (`-FetchModels [-ContextWindow N]` on Windows); `--context-window` requires `--fetch-models`, and neither applies to `custom-endpoint`. Re-running without fetching removes the generated `model_catalog_url` again.
 
 This mode does not set `model_catalog_json`, so model discovery uses the native Codex catalog. `requires_openai_auth = true` means an active native Codex/OpenAI login is required. Available models and features still depend on the account and rollout.
 
@@ -576,7 +580,6 @@ name = "openai"
 base_url = "https://codex.finnvnoi.top/backend-api/codex"
 env_key = "CODEX_API_KEY"
 wire_api = "responses"
-model_catalog_url = "https://codex.finnvnoi.top/backend-api/codex/models"
 supports_standalone_web_search = true
 supports_websockets = false
 requires_openai_auth = true
@@ -585,12 +588,14 @@ stream_max_retries = 10
 stream_idle_timeout_ms = 600000
 
 [features]
-api_key_model_discovery = true
+api_key_model_discovery = false
 ```
 
 `request_max_retries`, `stream_max_retries` và `stream_idle_timeout_ms` được ghi ở cả hai mode. Chúng giúp Codex thử lại stream bị đứt nhiều lần hơn và chờ tối đa 10 phút im lặng trước khi bỏ cuộc, giảm lỗi `Reconnecting n/5` / `stream closed before response.completed` ở các lượt dài hoặc chậm. Chúng không sửa được gateway chậm hoặc bị cắt kết nối; cần kiểm tra reverse proxy cho trường hợp đó.
 
 Capability `supports_standalone_web_search = true` cho phép Codex dùng endpoint tìm kiếm độc lập tương thích. Muốn yêu cầu tìm kiếm live, hãy thêm `web_search = "live"` ở cấp config; provider, model, runtime và policy của workspace vẫn phải hỗ trợ tính năng này.
+
+**Lấy danh sách model (mode account).** Installer hỏi `Fetch the model list from the API? [y/N]` (mặc định Không). Chọn **Không** thì không ghi `model_catalog_url` và `[features] api_key_model_discovery = false`, Codex dùng catalog native của nó. Chọn **Có** thì ghi `model_catalog_url = "<endpoint>/models"` trong `[model_providers.codex]` và `api_key_model_discovery = true`, để Codex đọc danh sách model từ endpoint, rồi hỏi tiếp `Context window override`. Nhập số như `200000` để ghi `model_context_window = 200000` ở cấp cao nhất; bỏ trống thì không ghi gì và giữ giá trị endpoint báo (ví dụ 272000 với `gpt-5.6-sol`, 128000 với các model `gpt-6.*` trên `codex.finnvnoi.top`). Bỏ trống không bao giờ ghi đè `model_context_window` bạn đã tự đặt. Codex cắt giá trị về `max_context_window` của model nên số lớn hơn mức endpoint cho phép sẽ không có tác dụng. Khi chạy bằng script: `--fetch-models [--context-window N]` (`-FetchModels [-ContextWindow N]` trên Windows); `--context-window` cần `--fetch-models`, và cả hai không áp dụng cho `custom-endpoint`. Chạy lại mà không fetch sẽ gỡ `model_catalog_url` đã sinh.
 
 Mode này không ghi `model_catalog_json` nên dùng catalog native của Codex. `requires_openai_auth = true` nghĩa là phải đăng nhập Codex/OpenAI native; model và tính năng thực tế vẫn phụ thuộc account và rollout.
 

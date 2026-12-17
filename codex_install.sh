@@ -13,6 +13,9 @@ PROFILE_BEGIN='# >>> codex-custom-endpoint >>>'
 PROFILE_END='# <<< codex-custom-endpoint <<<'
 NON_INTERACTIVE=0
 DOCTOR_MODE=0
+FETCH_MODELS=0
+CONTEXT_WINDOW=''
+CONTEXT_WINDOW_SET=0
 MODE=''
 MODE_SET=0
 
@@ -24,10 +27,13 @@ die() {
 usage() {
     printf '%s\n' \
         'Usage: ./codex_install.sh [--mode account|custom-endpoint] [--non-interactive | --doctor]' \
+        '                          [--fetch-models [--context-window N]]' \
         '' \
         'Without arguments, the installer prompts for mode, endpoint, API key, model, and effort.' \
         '--non-interactive requires --mode and uses the bundled defaults.' \
-        '--doctor checks the saved mode, config, and API key loading without printing the key.'
+        '--doctor checks the saved mode, config, and API key loading without printing the key.' \
+        '--fetch-models (account mode) lets Codex read the model list from the endpoint; without it Codex uses its own catalog.' \
+        '--context-window N (needs --fetch-models) writes model_context_window = N; omit it to keep the endpoint value.'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -51,6 +57,15 @@ while [ "$#" -gt 0 ]; do
         --doctor)
             DOCTOR_MODE=1
             ;;
+        --fetch-models)
+            FETCH_MODELS=1
+            ;;
+        --context-window)
+            [ "$#" -ge 2 ] || die '--context-window requires a positive integer.'
+            CONTEXT_WINDOW="$2"
+            CONTEXT_WINDOW_SET=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -64,6 +79,17 @@ done
 
 if [ "$NON_INTERACTIVE" -eq 1 ] && [ "$DOCTOR_MODE" -eq 0 ] && [ "$MODE_SET" -eq 0 ]; then
     die '--non-interactive requires --mode account or --mode custom-endpoint.'
+fi
+
+if [ "$CONTEXT_WINDOW_SET" -eq 1 ]; then
+    [ "$FETCH_MODELS" -eq 1 ] || die '--context-window needs --fetch-models.'
+    case "$CONTEXT_WINDOW" in
+        ''|*[!0-9]*) die 'Context window must be a positive integer.' ;;
+    esac
+    [ "$CONTEXT_WINDOW" -gt 0 ] 2>/dev/null || die 'Context window must be a positive integer.'
+fi
+if [ "$FETCH_MODELS" -eq 1 ] && [ "$MODE_SET" -eq 1 ] && [ "$MODE" != 'account' ]; then
+    die '--fetch-models only applies to account mode.'
 fi
 
 SCRIPT_DIRECTORY="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -354,6 +380,10 @@ write_config() {
     provider_auth_line='requires_openai_auth = true'
     # codex-lb client-setup: explicit catalog URL on the same origin as base_url.
     provider_catalog_url_line="model_catalog_url = $(toml_quote "${ENDPOINT%/}/models")"
+    context_line=''
+    if [ "$CONTEXT_WINDOW_SET" -eq 1 ] && [ -n "$CONTEXT_WINDOW" ]; then
+        context_line="model_context_window = $CONTEXT_WINDOW"
+    fi
     config_input="$CONFIG_PATH"
     [ -f "$config_input" ] || config_input='/dev/null'
     config_temporary_path="$(mktemp "$CODEX_HOME_PATH/.config.toml.XXXXXX")"
@@ -362,6 +392,8 @@ write_config() {
     PROVIDER_LINE="$provider_line" \
     EFFORT_LINE="$effort_line" \
     CATALOG_LINE="$catalog_line" \
+    CONTEXT_LINE="$context_line" \
+    FETCH_MODELS="$FETCH_MODELS" \
     PROVIDER_NAME_LINE="$provider_name_line" \
     PROVIDER_URL_LINE="$provider_url_line" \
     PROVIDER_ENV_LINE="$provider_env_line" \
@@ -378,6 +410,7 @@ write_config() {
             if (!seen_effort) print ENVIRON["EFFORT_LINE"]
             if (!seen_provider) print ENVIRON["PROVIDER_LINE"]
             if (ENVIRON["INSTALL_MODE"] == "custom-endpoint" && !seen_catalog) print ENVIRON["CATALOG_LINE"]
+            if (ENVIRON["CONTEXT_LINE"] != "" && !seen_context) print ENVIRON["CONTEXT_LINE"]
         }
         function emit_missing_provider() {
             if (!seen_provider_name) print ENVIRON["PROVIDER_NAME_LINE"]
@@ -385,7 +418,7 @@ write_config() {
             if (!seen_provider_env) print ENVIRON["PROVIDER_ENV_LINE"]
             if (!seen_provider_wire) print ENVIRON["PROVIDER_WIRE_LINE"]
             if (!seen_provider_web_search) print ENVIRON["PROVIDER_WEB_SEARCH_LINE"]
-            if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_catalog_url) print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
+            if (ENVIRON["INSTALL_MODE"] == "account" && ENVIRON["FETCH_MODELS"] == "1" && !seen_provider_catalog_url) print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
             if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_websocket) print ENVIRON["PROVIDER_WEBSOCKET_LINE"]
             if (ENVIRON["INSTALL_MODE"] == "account" && !seen_provider_auth) print ENVIRON["PROVIDER_AUTH_LINE"]
         }
@@ -439,6 +472,14 @@ write_config() {
                 if (line ~ /^[[:space:]]*service_tier[[:space:]]*=/) {
                     next
                 }
+                if (line ~ /^[[:space:]]*model_context_window[[:space:]]*=/) {
+                    # only replace the existing value when the installer was given one
+                    if (ENVIRON["CONTEXT_LINE"] != "") {
+                        if (!seen_context) print ENVIRON["CONTEXT_LINE"]
+                        seen_context = 1
+                        next
+                    }
+                }
                 print line
                 next
             }
@@ -471,7 +512,8 @@ write_config() {
                 }
                 if (line ~ /^[[:space:]]*model_catalog_url[[:space:]]*=/) {
                     if (ENVIRON["INSTALL_MODE"] == "account") {
-                        if (!seen_provider_catalog_url) print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
+                        # fetch -> (re)write the generated URL; no fetch -> drop it so Codex uses its own catalog
+                        if (ENVIRON["FETCH_MODELS"] == "1" && !seen_provider_catalog_url) print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
                         seen_provider_catalog_url = 1
                         next
                     }
@@ -507,7 +549,7 @@ write_config() {
                 print ENVIRON["PROVIDER_WIRE_LINE"]
                 print ENVIRON["PROVIDER_WEB_SEARCH_LINE"]
                 if (ENVIRON["INSTALL_MODE"] == "account") {
-                    print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
+                    if (ENVIRON["FETCH_MODELS"] == "1") print ENVIRON["PROVIDER_CATALOG_URL_LINE"]
                     print ENVIRON["PROVIDER_WEBSOCKET_LINE"]
                     print ENVIRON["PROVIDER_AUTH_LINE"]
                 }
@@ -810,6 +852,25 @@ else
         MODEL_DISPLAY_NAME="$(read_with_default 'Model display name' "$MODEL")"
     fi
     EFFORT="$(read_with_default 'Reasoning effort' "$DEFAULT_EFFORT")"
+    if [ "$MODE" = 'account' ] && [ "$FETCH_MODELS" -eq 0 ]; then
+        printf 'Fetch the model list from the API? [y/N]: ' >&2
+        IFS= read -r fetch_answer || die 'Could not read the fetch-models answer.'
+        case "$fetch_answer" in
+            y|Y|yes|YES|Yes|1) FETCH_MODELS=1 ;;
+        esac
+    fi
+    if [ "$MODE" = 'account' ] && [ "$FETCH_MODELS" -eq 1 ] && [ "$CONTEXT_WINDOW_SET" -eq 0 ]; then
+        printf 'Context window override [Enter = use the value the endpoint reports, e.g. 128000]: ' >&2
+        IFS= read -r CONTEXT_WINDOW || die 'Could not read the context window.'
+        CONTEXT_WINDOW="$(trim_api_key "$CONTEXT_WINDOW")"
+        if [ -n "$CONTEXT_WINDOW" ]; then
+            case "$CONTEXT_WINDOW" in
+                *[!0-9]*) die 'Context window must be a positive integer.' ;;
+            esac
+            [ "$CONTEXT_WINDOW" -gt 0 ] 2>/dev/null || die 'Context window must be a positive integer.'
+            CONTEXT_WINDOW_SET=1
+        fi
+    fi
 fi
 
 case "$ENDPOINT" in
@@ -910,7 +971,11 @@ set_table_key "model_providers.$PROVIDER_ID" 'request_max_retries' '6'
 set_table_key "model_providers.$PROVIDER_ID" 'stream_max_retries' '10'
 set_table_key "model_providers.$PROVIDER_ID" 'stream_idle_timeout_ms' '600000'
 if [ "$MODE" = 'account' ]; then
-    set_table_key 'features' 'api_key_model_discovery' 'true'
+    if [ "$FETCH_MODELS" -eq 1 ]; then
+        set_table_key 'features' 'api_key_model_discovery' 'true'
+    else
+        set_table_key 'features' 'api_key_model_discovery' 'false'
+    fi
 else
     remove_table_key 'features' 'api_key_model_discovery'
 fi
