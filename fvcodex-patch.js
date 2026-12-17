@@ -42,6 +42,12 @@ const SHOP = String(arg('shop', 'https://finnvnoi.top/shop/quota.php'));
 const API_KEY = String(arg('api-key', '') || '').trim();
 const MODEL_ARG = String(arg('model', '') || '').trim();
 const EFFORT_ARG = String(arg('effort', '') || '').trim();
+// Account mode only: let Codex read the model list from the endpoint (model_catalog_url +
+// features.api_key_model_discovery) instead of using its own catalog. codex_install.ps1 passes
+// the answers through the environment so nothing sensitive lands on a command line.
+const FETCH_MODELS = has('fetch-models') || /^(1|true|yes)$/i.test(String(process.env.CODEX_FETCH_MODELS || '').trim());
+const CONTEXT_CLI = String(arg('context-window', '') || '').trim();
+const CONTEXT_ARG = CONTEXT_CLI || (FETCH_MODELS ? String(process.env.CODEX_CONTEXT_WINDOW || '').trim() : '');
 const INSTALLER_VERSION_ARG = String(arg('installer-version', '') || '').trim();
 const INSTALL_ACTION_ARG = String(arg('install-action', 'install') || 'install').trim();
 const SHORTCUT_NAME = String(arg('shortcut', 'FVCodex'));
@@ -792,8 +798,17 @@ function setUserEnv(name, value) {
   else ok('env ' + name + (name === 'CODEX_API_KEY' ? ' (da dat)' : ' = ' + value));
 }
 
+function resolveContextWindow() {
+  if (!CONTEXT_ARG) return null;
+  if (!FETCH_MODELS) throw new Error('--context-window needs --fetch-models');
+  if (!/^\d+$/.test(CONTEXT_ARG) || Number(CONTEXT_ARG) <= 0) throw new Error('context window must be a positive integer, got: ' + CONTEXT_ARG);
+  return String(Number(CONTEXT_ARG));
+}
+
 function configure() {
   log(CONFIG_MODE === 'account' ? '=== FVCodex account config ===' : '=== FVCodex config ===');
+  const fetchModels = CONFIG_MODE === 'account' && FETCH_MODELS;
+  const contextWindow = CONFIG_MODE === 'account' ? resolveContextWindow() : null;
   const home = codexHome();
   fs.mkdirSync(home, { recursive: true });
   const cfgPath = path.join(home, 'config.toml');
@@ -809,7 +824,7 @@ function configure() {
     ['model_provider', tomlStr('codex')],
     ['model_reasoning_effort', tomlStr(effort)],
     ['model_catalog_json', CONFIG_MODE === 'custom-endpoint' ? tomlStr(path.join(home, CATALOG_NAME)) : null]
-  ]);
+  ].concat(contextWindow ? [['model_context_window', contextWindow]] : []));
   const providerLines = [
     'name = "openai"',
     'base_url = ' + tomlStr(endpoint),
@@ -822,15 +837,12 @@ function configure() {
     'stream_idle_timeout_ms = 600000'
   ];
   if (CONFIG_MODE === 'account') {
-    // Follows https://soju06.github.io/codex-lb/client-setup/ : explicit catalog URL on the
-    // same origin as base_url, and api_key_model_discovery so the Codex app
-    // refreshes its model picker from codex-lb instead of the bundled catalog.
-    providerLines.push(
-      'model_catalog_url = ' + tomlStr(endpoint + '/models'),
-      'supports_websockets = false',
-      'requires_openai_auth = true'
-    );
-    text = tomlSetTableKey(text, 'features', 'api_key_model_discovery', 'true');
+    // https://soju06.github.io/codex-lb/client-setup/ : with fetching on, an explicit catalog URL on
+    // the same origin as base_url plus api_key_model_discovery makes the Codex app read the model
+    // list from the endpoint. Without it both stay off and Codex keeps its own catalog.
+    if (fetchModels) providerLines.push('model_catalog_url = ' + tomlStr(endpoint + '/models'));
+    providerLines.push('supports_websockets = false', 'requires_openai_auth = true');
+    text = tomlSetTableKey(text, 'features', 'api_key_model_discovery', fetchModels ? 'true' : 'false');
   } else {
     text = tomlRemoveTableKey(text, 'features', 'api_key_model_discovery');
   }
@@ -846,6 +858,9 @@ function configure() {
   ok('config.toml: ' + cfgPath);
   ok('endpoint: ' + endpoint);
   ok('model: ' + model + ' (effort ' + effort + ')');
+  if (CONFIG_MODE === 'account') {
+    ok(fetchModels ? 'model list: fetched from the endpoint' + (contextWindow ? ' (context window ' + contextWindow + ')' : '') : 'model list: native Codex catalog');
+  }
 
   setUserEnv('CODEX_BASE_URL', endpoint);
   setUserEnv('CODEX_MODEL', model);

@@ -4,11 +4,23 @@ param(
     [ValidateSet('account', 'custom-endpoint')]
     [string]$Mode,
     [switch]$FVCodex,
-    [switch]$Doctor
+    [switch]$Doctor,
+    [switch]$FetchModels,
+    [string]$ContextWindow
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($PSBoundParameters.ContainsKey('ContextWindow') -and -not $FetchModels) {
+    throw '-ContextWindow needs -FetchModels.'
+}
+if ($FetchModels -and $PSBoundParameters.ContainsKey('Mode') -and $Mode -ne 'account') {
+    throw '-FetchModels only applies to account mode.'
+}
+if ($PSBoundParameters.ContainsKey('ContextWindow') -and $ContextWindow -notmatch '^[1-9][0-9]*$') {
+    throw 'Context window must be a positive integer.'
+}
 
 $DefaultEndpoint = 'https://codex.finnvnoi.top/backend-api/codex'
 $DefaultModel = 'gpt-5.6-sol'
@@ -916,7 +928,20 @@ else {
         $modelDisplayName = Read-PlainValue -Label 'Model display name' -DefaultValue $model
     }
     $effort = Read-PlainValue -Label 'Reasoning effort' -DefaultValue $savedEffort
+    if ($Mode -eq 'account') {
+        if (-not $FetchModels) {
+            $FetchModels = [switch](Read-YesNo (Ui 'Fetch the model list from the API?' 'Lay danh sach model tu API?'))
+        }
+        if ($FetchModels -and -not $PSBoundParameters.ContainsKey('ContextWindow')) {
+            $ctxAnswer = (Read-Host (Ui 'Context window override [Enter = use the value the endpoint reports, e.g. 128000]' 'Context window ghi de [Enter = dung gia tri endpoint bao, vi du 128000]')).Trim()
+            if ($ctxAnswer) {
+                if ($ctxAnswer -notmatch '^[1-9][0-9]*$') { throw 'Context window must be a positive integer.' }
+                $ContextWindow = $ctxAnswer
+            }
+        }
+    }
 }
+$ContextWindowValue = if ($FetchModels -and -not [string]::IsNullOrWhiteSpace($ContextWindow)) { $ContextWindow.Trim() } else { $null }
 
 Assert-Endpoint -Endpoint $endpoint
 if ([string]::IsNullOrWhiteSpace($model)) {
@@ -1025,14 +1050,24 @@ Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'stream_ma
 Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'stream_idle_timeout_ms' -EncodedValue '600000'
 if ($Mode -eq 'account') {
     Remove-TopLevelTomlValue -Lines $configLines -Key 'model_catalog_json'
-    # codex-lb client-setup: explicit catalog URL on the same origin as base_url, and
-    # api_key_model_discovery so the Codex app refreshes its model picker from codex-lb.
-    Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'model_catalog_url' -EncodedValue (ConvertTo-TomlBasicString (($endpoint.TrimEnd('/')) + '/models'))
+    # codex-lb client-setup: with fetching on, an explicit catalog URL on the same origin as base_url
+    # plus api_key_model_discovery makes Codex read the model list from the endpoint. Without it both
+    # stay off and Codex keeps its own catalog.
+    if ($FetchModels) {
+        Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'model_catalog_url' -EncodedValue (ConvertTo-TomlBasicString (($endpoint.TrimEnd('/')) + '/models'))
+    }
+    else {
+        Remove-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'model_catalog_url'
+    }
+    $discoveryValue = if ($FetchModels) { 'true' } else { 'false' }
     if (@($configLines | Where-Object { $_ -match '^\s*features\s*(=|\.)' }).Count -gt 0) {
         Write-Warning 'features is defined inline or with dotted keys; not adding api_key_model_discovery. Add it by hand.'
     }
     else {
-        Set-TableTomlValue -Lines $configLines -TableName 'features' -Key 'api_key_model_discovery' -EncodedValue 'true'
+        Set-TableTomlValue -Lines $configLines -TableName 'features' -Key 'api_key_model_discovery' -EncodedValue $discoveryValue
+    }
+    if ($null -ne $ContextWindowValue) {
+        Set-TopLevelTomlValue -Lines $configLines -Key 'model_context_window' -EncodedValue $ContextWindowValue
     }
     Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'supports_websockets' -EncodedValue $ProviderWebsocketsValue
     Set-TableTomlValue -Lines $configLines -TableName $providerTable -Key 'requires_openai_auth' -EncodedValue $ProviderRequiresAuthValue
@@ -1153,6 +1188,8 @@ function Install-FVCodexPortable {
     $env:CODEX_API_KEY = $ApiKey
     $env:CODEX_MODEL = $Model
     $env:CODEX_REASONING_EFFORT = $Effort
+    $env:CODEX_FETCH_MODELS = if ($FetchModels) { '1' } else { '0' }
+    $env:CODEX_CONTEXT_WINDOW = if ($null -ne $ContextWindowValue) { $ContextWindowValue } else { '' }
 
     if ($Profile -eq 'isolated') {
         Write-Host 'Preparing the isolated FVCodex account-shaped profile...' -ForegroundColor Cyan
